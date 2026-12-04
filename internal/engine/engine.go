@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kubernetes-sigs/kro/pkg/graph"
 	"github.com/kubernetes-sigs/kro/pkg/runtime"
@@ -85,6 +87,9 @@ type Result struct {
 	Ready bool
 	// Requeue is true when a node is not yet ready or a dependency is pending.
 	Requeue bool
+	// RequeueAfter, when set, asks for the next pass after this interval instead
+	// of the default requeue interval (an instance deletion waiting on a wave).
+	RequeueAfter time.Duration
 	// Complete is true when the loop processed all non-ignored nodes without
 	// early-returning on a pending dependency — safe to prune. It stays false
 	// on the GetDesired pending-dependency early return, because a pending pass
@@ -228,9 +233,11 @@ func (e *Engine) Reconcile(ctx context.Context, rt *runtime.Runtime, appliers ma
 		if !ok {
 			return res, res.failed(node.Spec.Meta.ID, StageRoute, fmt.Errorf("node %s: no applier configured for target %q", node.Spec.Meta.ID, target))
 		}
+		// A node the runtime has no apply order for gets wave 0: deleted last.
+		wave, _ := rt.ApplyOrder(node.Spec.Meta.ID)
 		observed := make([]*unstructured.Unstructured, 0, len(desired))
 		for _, obj := range desired {
-			obs, err := applier.Apply(ctx, obj)
+			obs, err := applier.Apply(ctx, stampDeletionMeta(obj, node.Spec.Meta.ID, wave))
 			if err != nil {
 				return res, res.failed(node.Spec.Meta.ID, StageApply, fmt.Errorf("node %s: apply to %s: %w", node.Spec.Meta.ID, target, err))
 			}
@@ -370,4 +377,20 @@ func externalCollectionSelector(desired *unstructured.Unstructured) (labels.Sele
 	}
 
 	return selector, nil
+}
+
+// stampDeletionMeta returns a copy of obj annotated with the node it came from
+// and that node's delete wave (ADR 0015). The copy keeps the runtime's desired
+// object untouched.
+func stampDeletionMeta(obj *unstructured.Unstructured, nodeID string, wave int) *unstructured.Unstructured {
+	out := obj.DeepCopy()
+	annotations := out.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	annotations[AnnotationNodeID] = nodeID
+	annotations[AnnotationDeleteWave] = strconv.Itoa(wave)
+	out.SetAnnotations(annotations)
+
+	return out
 }

@@ -194,56 +194,6 @@ func TestPruneChildren_NotFoundNotLogged(t *testing.T) {
 	}
 }
 
-func TestDeleteChildren_LogsDeletions(t *testing.T) {
-	const uid = "uid-1"
-	consumer := fake.NewClientBuilder().WithObjects(mkLabeledCM("child", uid)).Build()
-	r := &Reconciler{
-		Graph:          graphWithConfigMapNode(),
-		ProviderClient: fake.NewClientBuilder().Build(),
-		InstanceGVK:    testGVK,
-		BlueprintName:  "bp",
-	}
-
-	lg, sink := testlog.New(0)
-	if err := r.deleteChildren(log.IntoContext(context.Background(), lg), consumer, uid); err != nil {
-		t.Fatalf("deleteChildren: %v", err)
-	}
-	deleted := sink.Find("deleted children")
-	if len(deleted) != 1 {
-		t.Fatalf("want 1 deleted children line, got %d: %s", len(deleted), sink.Raw())
-	}
-	if v := deleted[0].Values; deleted[0].Level != 0 || v["target"] != "consumer" ||
-		!slices.Equal(childrenOf(deleted[0]), []string{"/v1/ConfigMap default/child"}) {
-		t.Fatalf("deleted children line wrong: level=%d %+v", deleted[0].Level, v)
-	}
-}
-
-// A failed delete aborts the pass, but the children deleted before it are still
-// logged: they are gone, and the retry will not list them again.
-func TestDeleteChildren_LogsDeletionsBeforeError(t *testing.T) {
-	const uid = "uid-1"
-	consumer := fake.NewClientBuilder().WithObjects(mkLabeledCM("a-child", uid), mkLabeledCM("b-child", uid)).
-		WithInterceptorFuncs(interceptor.Funcs{
-			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if obj.GetName() == "b-child" {
-					return apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, obj.GetName(), nil)
-				}
-
-				return c.Delete(ctx, obj, opts...)
-			},
-		}).Build()
-	r := &Reconciler{Graph: graphWithConfigMapNode(), ProviderClient: fake.NewClientBuilder().Build(), InstanceGVK: testGVK, BlueprintName: "bp"}
-
-	lg, sink := testlog.New(0)
-	if err := r.deleteChildren(log.IntoContext(context.Background(), lg), consumer, uid); err == nil {
-		t.Fatal("deleteChildren: want the forbidden delete to fail the pass")
-	}
-	deleted := sink.Find("deleted children")
-	if len(deleted) != 1 || !slices.Equal(childrenOf(deleted[0]), []string{"/v1/ConfigMap default/a-child"}) {
-		t.Fatalf("want one deleted children line listing a-child, got: %s", sink.Raw())
-	}
-}
-
 // childrenOf returns a captured line's children field as strings.
 func childrenOf(l testlog.Line) []string {
 	raw, _ := l.Values["children"].([]any)

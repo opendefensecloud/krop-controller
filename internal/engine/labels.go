@@ -21,6 +21,18 @@ const (
 	Finalizer = "krop.opendefense.cloud/gc"
 )
 
+// Annotations stamped on every applied child so instance deletion can delete
+// children in reverse dependency order and name the ones it waits on, from the
+// children alone (ADR 0015). Annotations rather than labels: krop never selects
+// children by node, and label values are limited to 63 characters.
+const (
+	// AnnotationNodeID is the blueprint resource ID the child was built from.
+	AnnotationNodeID = "krop.opendefense.cloud/node-id"
+	// AnnotationDeleteWave is kro's apply-order wave of that node, in decimal:
+	// the highest wave is deleted first, 0 (or missing) last.
+	AnnotationDeleteWave = "krop.opendefense.cloud/delete-wave"
+)
+
 // GCLabels returns the GC-tracking label set for one instance.
 func GCLabels(instanceUID, consumerCluster, blueprint string) map[string]string {
 	return map[string]string{

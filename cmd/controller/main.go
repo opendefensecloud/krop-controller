@@ -383,6 +383,9 @@ func run() error {
 			}
 			// The reconciler logs why the pass ended at V(1) (ADR 0013); nothing is
 			// logged here so the default level stays quiet.
+			if res.RequeueAfter > 0 {
+				return ctrl.Result{RequeueAfter: res.RequeueAfter}, nil
+			}
 			if res.Requeue {
 				return ctrl.Result{RequeueAfter: requeueInterval}, nil
 			}
