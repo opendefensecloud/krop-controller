@@ -97,6 +97,37 @@ kubectl --context ${PROVIDER_WORKSPACE} get rgd <name> \
 
 ---
 
+## Instance stuck in DELETING
+
+**Symptom.** A deleted instance stays with `status.state: DELETING` and
+`Ready=False` reason `Deleting`, message `waiting on <node>`.
+
+**Cause.** krop deletes children wave by wave and keeps the instance until every
+child is gone ([ADR 0015](../decisions/0015-ordered-instance-deletion.md)). The named
+node's child has been deleted but is held by its own finalizer (a cloud resource
+still deprovisioning, or a controller that is down), so its wave never finishes and
+lower waves wait.
+
+```sh
+# Find the instance UID, then the named node's children in each target:
+kubectl --context ${CONSUMER_WORKSPACE} get <kind> <name> -o jsonpath='{.metadata.uid}'
+kubectl --context ${PROVIDER_WORKSPACE} get <child-kind> -A \
+  -l krop.opendefense.cloud/instance-uid=<uid> \
+  -o custom-columns=NAME:.metadata.name,NODE:.metadata.annotations.krop\.opendefense\.cloud/node-id,WAVE:.metadata.annotations.krop\.opendefense\.cloud/delete-wave,FINALIZERS:.metadata.finalizers,DELETING:.metadata.deletionTimestamp
+```
+
+Fix / checks:
+- Look at the child's finalizers and its controller's logs or conditions; the
+  deletion continues by itself once the child is gone.
+- Reason `DeletionFailed` instead: the `Delete` (or list) was refused. For a provider
+  or host child the message names the node, the API reason and `ref <instance UID>`;
+  the controller log line with that UID has the raw error.
+- Consumer children vanished all at once, out of order: the instance was deleted with
+  foreground propagation, which lets kcp's garbage collector bypass krop's order for
+  consumer children ([operations.md](../operations.md#1-instance-delete-gc-the-common-path)).
+
+---
+
 ## Provider child orphaned after a consumer unbind
 
 **Symptom.** A consumer deleted its `APIBinding` mid-life; its provider-target
