@@ -31,8 +31,9 @@ and are found by the `instance-uid` label (ADR 0007).
   targets together.
 - The instance keeps the krop finalizer until no child with its `instance-uid`
   label exists in any target.
-- During deletion the instance status says it is deleting and names the nodes it is
-  waiting on; a rejected `Delete` is reported with a consumer-safe message.
+- During deletion the instance status says it is deleting; a rejected `Delete` is
+  reported with a consumer-safe message. No node names (changed after review, see
+  "What the consumer sees").
 
 ## Non-goals (possible follow-ups, each its own PR)
 
@@ -91,7 +92,7 @@ and are found by the `instance-uid` label (ADR 0007).
    change, but two nodes of the same kind in different waves delete in the wrong
    order, and the status cannot name the waiting node.
 
-Approach 1 was picked: approach 3 cannot produce the "waiting on <node>" message, and
+Approach 1 was picked: approach 3 cannot tell which node a child belongs to, and
 approach 2 gets the order wrong whenever a blueprint changes while instances exist.
 It also matches kro, whose behavior is a known quantity.
 
@@ -157,19 +158,19 @@ On an instance with a deletion timestamp and the krop finalizer:
   where a `Delete` failed: the instance is still being deleted. A blueprint that maps
   `status.state` itself keeps its value, as on apply passes (ADR 0014).
 - **Waiting on a wave:** `Ready=False`, reason **`Deleting`**, message
-  `waiting on <nodeA>, <nodeB>`: the distinct node IDs of the current wave's
-  remaining children, sorted. Children without a `node-id` annotation are not named;
-  if none in the wave has one, the message is `waiting on remaining resources`.
+  `deleting resources, ref <instance UID>`. (Changed after review: the first version
+  named the current wave's nodes, `waiting on <nodeA>, <nodeB>`, which shows the
+  blueprint's dependency layers that ADR 0014 keeps out of `Progressing`.)
 - **A rejected `Delete`:** `Ready=False`, reason **`DeletionFailed`**. Message per
-  ADR 0014: verbatim for an error from the consumer workspace; for the provider
-  workspace or the host, fixed text naming the node, the API status reason and
+  ADR 0014, without the node: verbatim for an error from the consumer workspace;
+  for the provider workspace or the host, fixed text with the API status reason and
   `ref <instance UID>`. The raw error is logged at the default level with the
   instance UID; the pass is not returned as an error but retried after the
   deletion requeue, and refreshes the liveness record. (Changed after the final
   review: controller-runtime's backoff would outgrow the sweeper's 5m stale window
   and hand a persistently failing deletion to the unordered sweep.)
 - **A child stuck terminating** (its own finalizer never clears): stays under
-  `Deleting` with its node named, indefinitely.
+  `Deleting`, indefinitely.
 - The `Progressing` condition is not updated during deletion.
 - The blueprint's other status fields keep their last value: no graph is evaluated
   while deleting (kro does the same).

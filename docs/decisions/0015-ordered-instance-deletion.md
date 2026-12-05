@@ -48,12 +48,17 @@ kro's algorithm, not its code.
 - **Status while deleting.** `status.state` is `DELETING` (kro's vocabulary) on
   every deletion pass, failed ones included; a blueprint that maps `status.state`
   keeps its own value. The `Ready` condition is `False` with:
-  - reason `Deleting`, message `waiting on <node>, <node>` (the wave's node IDs,
-    sorted), or `waiting on remaining resources` for children without a node;
+  - reason `Deleting`, message `deleting resources, ref <instance UID>`;
   - reason `DeletionFailed` when a `Delete` or a list is refused: verbatim for the
-    consumer's own workspace, otherwise the node, the API status reason and
+    consumer's own workspace, otherwise the API status reason and
     `ref <instance UID>` (ADR 0014).
-  `Progressing` and the blueprint's status fields keep their last value.
+  `Progressing` and the blueprint's status fields keep their last value
+  (`Progressing` normally `100%`); `DELETING` is the signal.
+- **No node names while deleting.** ADR 0014 keeps how the provider built the
+  offering out of `Progressing`; naming each wave's nodes would show the
+  blueprint's dependency layers in order. The ref leads the provider to the
+  instance's children, whose annotations carry the node and wave, and to the
+  deletion log lines, which name the nodes.
 - **A failed list deletes nothing.** Without every target's children the highest
   wave is unknown. When a List fails because the target no longer serves the kind
   in that version (NoMatch, or NotFound while the REST mapper still caches it),
@@ -71,28 +76,32 @@ kro's algorithm, not its code.
   does not take over a deletion that is still in progress and delete without order.
   The liveness record itself is excluded from the children (it carries the
   `instance-uid` label too).
-- **A stuck child stays `Deleting`.** A child held by its own finalizer is reported
-  as the node krop waits on, for as long as it takes. There is no time-based
+- **A stuck child stays `Deleting`.** A child held by its own finalizer keeps the
+  instance in `Deleting` for as long as it takes. There is no time-based
   escalation to a failure and no forcing past it.
 
 Considered and not taken: reusing kro's ApplySet code (one cluster, one client,
 inventory on the instance); stamping only the node ID and looking the wave up in
 the current graph (wrong order after a blueprint change, no wave for a removed
 node, no graph in the sweeper); ordering by kind (wrong for two nodes of the same
-kind in different waves, cannot name the waiting node); escalating a stuck deletion
-to a failure after a grace period, or skipping the stuck node (possible follow-ups).
+kind in different waves, and no node to look for in the log); naming the current
+wave's nodes, or one node as creation does, in the `Ready` message (shows how the
+offering is built); escalating a stuck deletion to a failure after a grace period,
+or skipping the stuck node (possible follow-ups).
 
 ## Consequences
 
 - Dependents are deleted before what they depend on, in the consumer workspace, the
   provider workspace and the host cluster alike.
-- The consumer sees `DELETING` and which node krop waits on until the instance is
-  gone; `kubectl wait --for=delete` and portal views can rely on it. `Deleting`,
-  `DeletionFailed` and `DELETING` are part of the status API (ADR 0014).
+- The consumer sees `DELETING` until the instance is gone, but not which part is
+  still going; `kubectl wait --for=delete` and portal views can rely on it.
+  `Deleting`, `DeletionFailed` and `DELETING` are part of the status API (ADR 0014).
 - A child that never finishes deleting keeps the instance, and every lower wave,
   in place indefinitely, and keeps its provider and host children out of the
-  sweeper's reach. Find it from the node in the `Ready` message and the
-  `instance-uid` label.
+  sweeper's reach. The provider finds it from the ref: the `instance-uid` label,
+  then the child still present with a deletion timestamp.
+- Creation still names the node a pass stopped at in its `Ready` message (ADR 0014);
+  deletion is stricter.
 - Every child gets two annotations on its next apply after the upgrade; until then
   the old children are wave 0 and deleted together, last.
 - **Foreground cascade bypasses the order for consumer children.** Consumer

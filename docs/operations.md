@@ -185,7 +185,7 @@ leader election runs multiple active managers and is unsupported.
   | Instance `.status` | `Ready` | `True` when every included child passed readiness. When `False`, the reason says what the consumer does about it: `InProgress` (wait), `ReferenceNotFound`, `ReferenceFailed`, `ApplyFailed`, `EvaluationFailed`, `RoutingFailed` |
   | Instance `.status` | `Progressing` | `True` while still converging; the message is only the share of ready nodes, e.g. `33%` |
   | Instance `.status.state` | — | `ACTIVE` (ready), `IN_PROGRESS`, or `ERROR` when a retry will not help (the STATE column); `DELETING` from the moment the instance is deleted until it is gone. A blueprint that maps `status.state` in its `schema.status` sets it instead, with its own values and meaning; read `Ready` for health then |
-  | Instance `.status` (deleting) | `Ready=False` reason `Deleting` / `DeletionFailed` | `Deleting`: krop waits on the named nodes' children to go (`waiting on <node>, ...`). `DeletionFailed`: deleting or listing a child was refused; same message rules as above ([ADR 0015](decisions/0015-ordered-instance-deletion.md)) |
+  | Instance `.status` (deleting) | `Ready=False` reason `Deleting` / `DeletionFailed` | `Deleting`: krop waits on the instance's children to go, message `deleting resources, ref <instance UID>`. `DeletionFailed`: deleting or listing a child was refused; same message rules as below, but deletion messages never name a node ([ADR 0015](decisions/0015-ordered-instance-deletion.md)) |
 
   krop writes this status on every pass, including failed ones. The `Ready` message
   passes the consumer's own errors through; for anything from the provider workspace
@@ -211,7 +211,7 @@ every child carries the `krop.opendefense.cloud/delete-wave` annotation, and eac
 pass deletes only the highest remaining wave across all targets, then requeues
 after 5s. The finalizer is removed only once no child is left anywhere. While
 deleting, the instance shows `status.state: DELETING` and `Ready=False` reason
-`Deleting` naming the nodes krop waits on
+`Deleting` with `ref <instance UID>`, but no node names
 ([ADR 0015](decisions/0015-ordered-instance-deletion.md)). Children are found by an
 **instance-UID label** (owner references cannot cross workspaces).
 
