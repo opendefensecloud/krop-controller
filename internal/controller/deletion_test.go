@@ -16,7 +16,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -539,5 +543,100 @@ func TestListOwnedChildren_NotFoundSkipped(t *testing.T) {
 	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
 	if failure != nil || len(children) != 0 {
 		t.Fatalf("children = %+v, failure = %+v; want none", children, failure)
+	}
+}
+
+var (
+	widgetV1alpha1 = schema.GroupVersionKind{Group: "example.com", Version: "v1alpha1", Kind: "Widget"}
+	widgetV1       = schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
+)
+
+// unservedVersionProvider is a provider client that no longer serves Widgets
+// in v1alpha1 (NotFound, as through a REST mapper that still caches it) but
+// still holds them, readable through v1.
+func unservedVersionProvider(items ...unstructured.Unstructured) client.Client {
+	return fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
+			ul := list.(*unstructured.UnstructuredList)
+			if ul.GroupVersionKind().Version != widgetV1.Version {
+				return apierrors.NewNotFound(schema.GroupResource{Group: "example.com", Resource: "widgets"}, "")
+			}
+			ul.Items = items
+
+			return nil
+		},
+	}).Build()
+}
+
+// widgetDiscovery reports Widgets served in the given versions.
+func widgetDiscovery(versions ...string) *fakediscovery.FakeDiscovery {
+	d := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{}}
+	for _, v := range versions {
+		d.Resources = append(d.Resources, &metav1.APIResourceList{
+			GroupVersion: "example.com/" + v,
+			APIResources: []metav1.APIResource{{Name: "widgets", Kind: "Widget", Namespaced: true}},
+		})
+	}
+
+	return d
+}
+
+// widgetReconciler routes one v1alpha1 Widget node to the provider.
+func widgetReconciler(provider client.Client, d discovery.DiscoveryInterface) *Reconciler {
+	return &Reconciler{
+		Graph:          graphOf(map[string]schema.GroupVersionKind{"widget": widgetV1alpha1}),
+		ProviderClient: provider,
+		Routing:        map[string]kropengine.Target{"widget": kropengine.TargetProvider},
+		Discovery:      map[kropengine.Target]discovery.DiscoveryInterface{kropengine.TargetProvider: d},
+	}
+}
+
+// A kind still served in another version keeps its objects: they are listed
+// through the served version, not taken as gone.
+func TestListOwnedChildren_UnservedVersionListsServedOne(t *testing.T) {
+	r := widgetReconciler(unservedVersionProvider(*mkChild(widgetV1, "w", "widget", 1)), widgetDiscovery("v1"))
+
+	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	if failure != nil {
+		t.Fatalf("failure = %v, want none", failure.err)
+	}
+	if len(children) != 1 || children[0].gvk != widgetV1 || children[0].node != "widget" {
+		t.Fatalf("children = %+v, want the widget listed through v1", children)
+	}
+}
+
+// A kind served in no version is gone, and so are its objects.
+func TestListOwnedChildren_KindGoneSkipped(t *testing.T) {
+	r := widgetReconciler(unservedVersionProvider(*mkChild(widgetV1, "w", "widget", 1)), widgetDiscovery())
+
+	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	if failure != nil || len(children) != 0 {
+		t.Fatalf("children = %+v, failure = %+v; want none", children, failure)
+	}
+}
+
+// Without discovery krop cannot tell a gone kind from an unserved version, so
+// the pass fails rather than risk skipping live children.
+func TestListOwnedChildren_DiscoveryErrorFails(t *testing.T) {
+	d := widgetDiscovery("v1")
+	d.PrependReactor("get", "group", func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, forbidden
+	})
+	r := widgetReconciler(unservedVersionProvider(), d)
+
+	_, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	if failure == nil || failure.target != kropengine.TargetProvider || !apierrors.IsForbidden(failure.err) {
+		t.Fatalf("failure = %+v, want a provider failure carrying the discovery error", failure)
+	}
+}
+
+// Discovery says the version is served, yet the List was NotFound: the two
+// disagree (a CRD update in flight), so the pass fails and retries.
+func TestListOwnedChildren_ServedVersionNotFoundFails(t *testing.T) {
+	r := widgetReconciler(unservedVersionProvider(), widgetDiscovery("v1alpha1"))
+
+	_, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	if failure == nil || failure.target != kropengine.TargetProvider || !apierrors.IsNotFound(failure.err) {
+		t.Fatalf("failure = %+v, want a provider failure carrying the NotFound", failure)
 	}
 }

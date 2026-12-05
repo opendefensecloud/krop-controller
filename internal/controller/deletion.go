@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/selection"
+	"k8s.io/client-go/discovery"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -105,8 +106,8 @@ var notLivenessRecord = func() *labels.Requirement {
 var deletionTargets = []kropengine.Target{kropengine.TargetConsumer, kropengine.TargetProvider, kropengine.TargetHost}
 
 // listOwnedChildren lists the instance's children (by the instance-uid label)
-// in every target, over each target's child GVKs from the graph. A kind the
-// target no longer serves counts as empty. Any other list error stops the
+// in every target, over each target's child GVKs from the graph (listChildKind
+// handles a kind the target no longer serves). Any other list error stops the
 // listing and is returned with its target: without every target's children the
 // highest wave is unknown, so the caller must delete nothing.
 func (r *Reconciler) listOwnedChildren(ctx context.Context, clients map[kropengine.Target]client.Client, instanceUID string) ([]ownedChild, *listFailure) {
@@ -121,23 +122,15 @@ func (r *Reconciler) listOwnedChildren(ctx context.Context, clients map[kropengi
 			continue
 		}
 		for _, gvk := range r.childGVKs(target) {
-			list := &unstructured.UnstructuredList{}
-			list.SetGroupVersionKind(gvk)
-			if err := cl.List(ctx, list, sel); err != nil {
-				// A kind the target no longer serves has no objects left: NoMatch once
-				// the REST mapper knows, NotFound while it still caches the kind (a
-				// List never returns NotFound for an empty result).
-				if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) {
-					continue
-				}
-
+			items, listed, err := r.listChildKind(ctx, cl, target, gvk, sel)
+			if err != nil {
 				return nil, &listFailure{target: target, err: fmt.Errorf("listing %s children: %w", gvk.Kind, err)}
 			}
-			for i := range list.Items {
-				obj := &list.Items[i]
+			for i := range items {
+				obj := &items[i]
 				out = append(out, ownedChild{
 					target: target,
-					gvk:    gvk,
+					gvk:    listed,
 					obj:    obj,
 					node:   obj.GetAnnotations()[kropengine.AnnotationNodeID],
 					wave:   waveOf(obj),
@@ -147,6 +140,83 @@ func (r *Reconciler) listOwnedChildren(ctx context.Context, clients map[kropengi
 	}
 
 	return out, nil
+}
+
+// listChildKind lists one child kind and returns the GVK it was listed
+// through. A kind the target no longer serves in gvk's version fails the List
+// with NoMatch, or with NotFound while the REST mapper still caches it (a List
+// never returns NotFound for an empty result). The target's discovery then
+// decides: a kind served in another version still has its objects, so they are
+// listed through that version; a kind served in no version has none left.
+// Without discovery (the consumer, whose children carry an ownerReference to
+// the instance) an unserved kind counts as empty.
+func (r *Reconciler) listChildKind(ctx context.Context, cl client.Client, target kropengine.Target, gvk schema.GroupVersionKind, sel client.ListOption) ([]unstructured.Unstructured, schema.GroupVersionKind, error) {
+	items, err := listKind(ctx, cl, gvk, sel)
+	if err == nil || (!meta.IsNoMatchError(err) && !apierrors.IsNotFound(err)) {
+		return items, gvk, err
+	}
+	d := r.Discovery[target]
+	if d == nil {
+		return nil, gvk, nil
+	}
+	version, derr := servedVersion(d, gvk.GroupKind())
+	switch {
+	case derr != nil:
+		return nil, gvk, fmt.Errorf("discovering served versions: %w", derr)
+	case version == "":
+		return nil, gvk, nil
+	case version == gvk.Version:
+		// Discovery serves the version the List was refused for: the two
+		// disagree while a CRD changes. Fail the pass; the next one retries.
+		return nil, gvk, err
+	}
+	served := schema.GroupVersionKind{Group: gvk.Group, Version: version, Kind: gvk.Kind}
+	items, err = listKind(ctx, cl, served, sel)
+
+	return items, served, err
+}
+
+func listKind(ctx context.Context, cl client.Client, gvk schema.GroupVersionKind, sel client.ListOption) ([]unstructured.Unstructured, error) {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(gvk)
+	if err := cl.List(ctx, list, sel); err != nil {
+		return nil, err
+	}
+
+	return list.Items, nil
+}
+
+// servedVersion returns a version discovery serves gk in, the group's
+// preferred version first, or "" when no version serves it.
+func servedVersion(d discovery.DiscoveryInterface, gk schema.GroupKind) (string, error) {
+	groups, err := d.ServerGroups()
+	if err != nil {
+		return "", err
+	}
+	for _, g := range groups.Groups {
+		if g.Name != gk.Group {
+			continue
+		}
+		for _, v := range append([]metav1.GroupVersionForDiscovery{g.PreferredVersion}, g.Versions...) {
+			if v.GroupVersion == "" {
+				continue
+			}
+			resources, err := d.ServerResourcesForGroupVersion(v.GroupVersion)
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			for _, res := range resources.APIResources {
+				if res.Kind == gk.Kind && !strings.Contains(res.Name, "/") {
+					return v.Version, nil
+				}
+			}
+		}
+	}
+
+	return "", nil
 }
 
 // reconcileDeletion runs one deletion pass for an instance that carries the

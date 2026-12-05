@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -69,6 +70,12 @@ type Reconciler struct {
 	// default to consumer). Populated on publish from the wrapper spec's ToKro.
 	// Not yet consumed by the engine (annotation-based routing remains this task).
 	Routing map[string]kropengine.Target
+	// Discovery tells, per target, which API versions the target serves. The
+	// deletion pass asks it when a child kind's List fails as unserved, to tell
+	// a removed kind (no objects left) from a removed version (objects still
+	// stored under another one). Set for the provider and host targets; the
+	// consumer has none, its children are reclaimed through their ownerReference.
+	Discovery map[kropengine.Target]discovery.DiscoveryInterface
 }
 
 // recordNamespace returns the configured liveness-record namespace, or the
