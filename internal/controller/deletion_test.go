@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	krograph "github.com/kubernetes-sigs/kro/pkg/graph"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -130,7 +131,7 @@ func TestListOwnedChildren_NoMatchSkipped(t *testing.T) {
 		ProviderClient: fake.NewClientBuilder().Build(),
 	}
 
-	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(consumer), "uid-1")
+	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(consumer), "cluster1", "uid-1")
 	if failure != nil {
 		t.Fatalf("listOwnedChildren: unexpected failure %+v", failure)
 	}
@@ -151,7 +152,7 @@ func TestListOwnedChildren_ListErrorReportsTarget(t *testing.T) {
 		Routing:        map[string]kropengine.Target{"record": kropengine.TargetProvider},
 	}
 
-	_, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	_, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "cluster1", "uid-1")
 	if failure == nil || failure.target != kropengine.TargetProvider || !apierrors.IsForbidden(failure.err) {
 		t.Fatalf("failure = %+v, want a Forbidden failure in the provider target", failure)
 	}
@@ -473,7 +474,7 @@ func TestListOwnedChildren_SkipsLivenessRecord(t *testing.T) {
 		t.Fatalf("seed liveness record: %v", err)
 	}
 
-	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "cluster1", "uid-1")
 	if failure != nil || len(children) != 0 {
 		t.Fatalf("children = %+v, failure = %+v; want none", children, failure)
 	}
@@ -544,7 +545,7 @@ func TestListOwnedChildren_NotFoundSkipped(t *testing.T) {
 		Routing:        map[string]kropengine.Target{"record": kropengine.TargetProvider},
 	}
 
-	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "cluster1", "uid-1")
 	if failure != nil || len(children) != 0 {
 		t.Fatalf("children = %+v, failure = %+v; want none", children, failure)
 	}
@@ -555,10 +556,10 @@ var (
 	widgetV1       = schema.GroupVersionKind{Group: "example.com", Version: "v1", Kind: "Widget"}
 )
 
-// unservedVersionProvider is a provider client that no longer serves Widgets
+// unservedVersionClient is a client that no longer serves Widgets
 // in v1alpha1 (NotFound, as through a REST mapper that still caches it) but
 // still holds them, readable through v1.
-func unservedVersionProvider(items ...unstructured.Unstructured) client.Client {
+func unservedVersionClient(items ...unstructured.Unstructured) client.Client {
 	return fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 		List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
 			ul := list.(*unstructured.UnstructuredList)
@@ -598,9 +599,9 @@ func widgetReconciler(provider client.Client, d discovery.DiscoveryInterface) *R
 // A kind still served in another version keeps its objects: they are listed
 // through the served version, not taken as gone.
 func TestListOwnedChildren_UnservedVersionListsServedOne(t *testing.T) {
-	r := widgetReconciler(unservedVersionProvider(*mkChild(widgetV1, "w", "widget", 1)), widgetDiscovery("v1"))
+	r := widgetReconciler(unservedVersionClient(*mkChild(widgetV1, "w", "widget", 1)), widgetDiscovery("v1"))
 
-	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "cluster1", "uid-1")
 	if failure != nil {
 		t.Fatalf("failure = %v, want none", failure.err)
 	}
@@ -611,9 +612,9 @@ func TestListOwnedChildren_UnservedVersionListsServedOne(t *testing.T) {
 
 // A kind served in no version is gone, and so are its objects.
 func TestListOwnedChildren_KindGoneSkipped(t *testing.T) {
-	r := widgetReconciler(unservedVersionProvider(*mkChild(widgetV1, "w", "widget", 1)), widgetDiscovery())
+	r := widgetReconciler(unservedVersionClient(*mkChild(widgetV1, "w", "widget", 1)), widgetDiscovery())
 
-	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "cluster1", "uid-1")
 	if failure != nil || len(children) != 0 {
 		t.Fatalf("children = %+v, failure = %+v; want none", children, failure)
 	}
@@ -626,9 +627,9 @@ func TestListOwnedChildren_DiscoveryErrorFails(t *testing.T) {
 	d.PrependReactor("get", "group", func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, nil, forbidden
 	})
-	r := widgetReconciler(unservedVersionProvider(), d)
+	r := widgetReconciler(unservedVersionClient(), d)
 
-	_, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	_, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "cluster1", "uid-1")
 	if failure == nil || failure.target != kropengine.TargetProvider || !apierrors.IsForbidden(failure.err) {
 		t.Fatalf("failure = %+v, want a provider failure carrying the discovery error", failure)
 	}
@@ -637,10 +638,122 @@ func TestListOwnedChildren_DiscoveryErrorFails(t *testing.T) {
 // Discovery says the version is served, yet the List was NotFound: the two
 // disagree (a CRD update in flight), so the pass fails and retries.
 func TestListOwnedChildren_ServedVersionNotFoundFails(t *testing.T) {
-	r := widgetReconciler(unservedVersionProvider(), widgetDiscovery("v1alpha1"))
+	r := widgetReconciler(unservedVersionClient(), widgetDiscovery("v1alpha1"))
 
-	_, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "uid-1")
+	_, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "cluster1", "uid-1")
 	if failure == nil || failure.target != kropengine.TargetProvider || !apierrors.IsNotFound(failure.err) {
 		t.Fatalf("failure = %+v, want a provider failure carrying the NotFound", failure)
+	}
+}
+
+// Only krop's own record is skipped, by its identity: a child whose template
+// carries the liveness label is still the instance's child (a label from the
+// template, possibly filled from consumer input, must not hide it).
+func TestListOwnedChildren_ChildWithLivenessLabelListed(t *testing.T) {
+	child := mkChild(cmGVK, "cluster1-demo-record", "record", 1)
+	child.SetLabels(map[string]string{kropengine.LabelInstanceUID: "uid-1", kropengine.LabelLiveness: "false"})
+	r := &Reconciler{
+		Graph:          graphOf(map[string]schema.GroupVersionKind{"record": cmGVK}),
+		ProviderClient: fake.NewClientBuilder().WithObjects(child).Build(),
+		Routing:        map[string]kropengine.Target{"record": kropengine.TargetProvider},
+	}
+	if err := r.writeLivenessRecord(context.Background(), "cluster1", "uid-1"); err != nil {
+		t.Fatalf("seed liveness record: %v", err)
+	}
+
+	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(fake.NewClientBuilder().Build()), "cluster1", "uid-1")
+	if failure != nil {
+		t.Fatalf("failure = %v, want none", failure.err)
+	}
+	if len(children) != 1 || children[0].obj.GetName() != "cluster1-demo-record" {
+		t.Fatalf("children = %+v, want only the labelled child, not the record", children)
+	}
+}
+
+// A consumer kind still served in another version keeps its objects too: the
+// consumer's discovery lists them through it, so a higher-wave consumer child
+// is not skipped and its provider dependency not deleted under it.
+func TestListOwnedChildren_ConsumerUnservedVersionListsServedOne(t *testing.T) {
+	var asked string
+	r := &Reconciler{
+		Graph:          graphOf(map[string]schema.GroupVersionKind{"widget": widgetV1alpha1}),
+		ProviderClient: fake.NewClientBuilder().Build(),
+		ConsumerDiscovery: func(_ context.Context, clusterName string) (discovery.DiscoveryInterface, error) {
+			asked = clusterName
+
+			return widgetDiscovery("v1"), nil
+		},
+	}
+	consumer := unservedVersionClient(*mkChild(widgetV1, "w", "widget", 2))
+
+	children, failure := r.listOwnedChildren(context.Background(), r.targetClients(consumer), "cluster1", "uid-1")
+	if failure != nil {
+		t.Fatalf("failure = %v, want none", failure.err)
+	}
+	if asked != "cluster1" {
+		t.Fatalf("consumer discovery asked for cluster %q, want cluster1", asked)
+	}
+	if len(children) != 1 || children[0].target != kropengine.TargetConsumer || children[0].gvk != widgetV1 {
+		t.Fatalf("children = %+v, want the consumer widget listed through v1", children)
+	}
+}
+
+// Without the consumer's discovery the gap cannot be told from a gone kind, so
+// the pass fails rather than skip a consumer child.
+func TestListOwnedChildren_ConsumerDiscoveryErrorFails(t *testing.T) {
+	r := &Reconciler{
+		Graph:          graphOf(map[string]schema.GroupVersionKind{"widget": widgetV1alpha1}),
+		ProviderClient: fake.NewClientBuilder().Build(),
+		ConsumerDiscovery: func(context.Context, string) (discovery.DiscoveryInterface, error) {
+			return nil, forbidden
+		},
+	}
+
+	_, failure := r.listOwnedChildren(context.Background(), r.targetClients(unservedVersionClient()), "cluster1", "uid-1")
+	if failure == nil || failure.target != kropengine.TargetConsumer || !apierrors.IsForbidden(failure.err) {
+		t.Fatalf("failure = %+v, want a consumer failure carrying the discovery error", failure)
+	}
+}
+
+// A long wave keeps the liveness record fresh while it deletes, not only at the
+// end of the pass: the sweeper must not take a slow deletion over.
+func TestDeletion_RefreshesLivenessDuringLongWave(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	var events []string
+	record := kropengine.LivenessRecordName("cluster1", "uid-1")
+	trackLiveness := func(obj client.Object) {
+		if obj.GetName() == record {
+			events = append(events, "liveness")
+		}
+	}
+	f := newDeletionFixture(t,
+		[]client.Object{mkChild(cmGVK, "app-a", "app", 1), mkChild(cmGVK, "app-b", "app", 1), mkChild(cmGVK, "app-c", "app", 1)}, nil,
+		interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			events = append(events, "delete "+obj.GetName())
+			now = now.Add(40 * time.Second) // a slow Delete
+
+			return c.Delete(ctx, obj, opts...)
+		}},
+		interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				trackLiveness(obj)
+
+				return c.Create(ctx, obj, opts...)
+			},
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				trackLiveness(obj)
+
+				return c.Update(ctx, obj, opts...)
+			},
+		})
+	f.r.clock = func() time.Time { return now }
+
+	if _, err := f.reconcile(); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	first, last := slices.Index(events, "delete app-a"), slices.Index(events, "delete app-c")
+	if len(events) == 0 || events[0] != "liveness" || first < 0 || last < 0 ||
+		!slices.Contains(events[first+1:last], "liveness") {
+		t.Fatalf("events = %v, want a refresh before the first Delete and one between the first and last", events)
 	}
 }

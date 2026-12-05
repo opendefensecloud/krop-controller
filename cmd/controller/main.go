@@ -51,6 +51,7 @@ import (
 	mcbuilder "sigs.k8s.io/multicluster-runtime/pkg/builder"
 	mccontroller "sigs.k8s.io/multicluster-runtime/pkg/controller"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
+	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 
 	kropv1alpha1 "go.opendefense.cloud/krop-controller/api/v1alpha1"
@@ -380,6 +381,16 @@ func run() error {
 			BlueprintName:  exportName,
 			Routing:        sb.routing,
 			Discovery:      childDiscovery,
+			// Built on demand: only a deletion pass whose List of a consumer child
+			// kind fails as unserved asks the consumer's logical cluster.
+			ConsumerDiscovery: func(ctx context.Context, clusterName string) (discovery.DiscoveryInterface, error) {
+				cl, err := imgr.GetCluster(ctx, multicluster.ClusterName(clusterName))
+				if err != nil {
+					return nil, err
+				}
+
+				return discovery.NewDiscoveryClientForConfig(cl.GetConfig())
+			},
 		}
 
 		reconcileFn := mcreconcile.Func(func(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {

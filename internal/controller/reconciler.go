@@ -76,6 +76,10 @@ type Reconciler struct {
 	// stored under another one). Set for the provider and host targets; the
 	// consumer has none, its children are reclaimed through their ownerReference.
 	Discovery map[kropengine.Target]discovery.DiscoveryInterface
+	// ConsumerDiscovery returns the discovery of a consumer's logical cluster.
+	ConsumerDiscovery func(ctx context.Context, clusterName string) (discovery.DiscoveryInterface, error)
+
+	clock func() time.Time
 }
 
 // recordNamespace returns the configured liveness-record namespace, or the
