@@ -116,6 +116,24 @@ func TestLabelingApplier_MergesLabels_NoMutateCaller(t *testing.T) {
 	}
 }
 
+// The liveness label marks krop's own record; a child never carries it, even
+// when its template (possibly filled from consumer input) sets it.
+func TestLabelingApplier_DropsLivenessLabel(t *testing.T) {
+	inner := &fakeApplier{}
+	a := NewLabelingApplier(inner, map[string]string{LabelInstanceUID: "uid-1"})
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]any{"name": "x", "labels": map[string]any{LabelLiveness: "true", "keep": "me"}},
+	}}
+	if _, err := a.Apply(context.Background(), obj); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	got := inner.applied[0].GetLabels()
+	if _, ok := got[LabelLiveness]; ok || got["keep"] != "me" || got[LabelInstanceUID] != "uid-1" {
+		t.Fatalf("labels = %v, want the liveness label dropped and the rest kept", got)
+	}
+}
+
 func TestRecordingApplier_RecordsFinalIdentity(t *testing.T) {
 	// Chain: Qualifying(Recording(fake)) — the recorder is innermost, so it must
 	// observe the RENAMED name that Qualifying set before delegating.
