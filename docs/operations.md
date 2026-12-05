@@ -217,13 +217,15 @@ deleting, the instance shows `status.state: DELETING` and `Ready=False` reason
 
 **After upgrading.** Children applied by a krop version without ordered deletion
 have no `delete-wave` annotation until their next apply (within about 30s for a
-live instance). Until then they count as wave 0 and are deleted together, after
-every annotated child, so reverse order among them is not guaranteed. An instance
+live instance). Until then they count as wave 0: they are deleted after every
+child with a positive wave, together with any child stamped wave 0, so reverse
+order among them is not guaranteed. An instance
 deleted right after the upgrade can therefore lose a dependent and its dependency
 in the same pass.
 
-Deletion passes refresh the liveness record (below), so the Sweeper never takes
-over a deletion that is still in progress. A child stuck behind its own finalizer
+Deletion passes refresh the liveness record (below) when they start and at least
+once a minute while deleting, so the Sweeper never takes over a deletion that is
+still in progress. A child stuck behind its own finalizer
 keeps the instance in `DELETING` indefinitely; see
 [troubleshooting](guides/troubleshooting.md#instance-stuck-in-deleting).
 

@@ -65,17 +65,21 @@ kro's algorithm, not its code.
   the target's discovery decides: a kind served in another version is listed
   through that version, since its objects are still stored; a kind served in no
   version counts as empty, so a removed CRD or binding cannot hold the finalizer
-  forever. The consumer target has no discovery client and counts it as empty;
-  its children are reclaimed through their ownerReference.
+  forever. This holds in every target, the consumer's logical cluster included:
+  its children's ownerReference guarantees they go eventually, not in order.
 - **A failed pass is logged, not returned.** The raw error goes to the controller
   log at the default level with the instance UID (the status's `ref`), and the pass
   is retried after 5s. Returning it would put the instance under controller-runtime's
   exponential backoff, which outgrows the sweeper's 5-minute stale window and would
   hand a persistently failing deletion to the unordered sweep.
 - **Deletion passes refresh the liveness record**, so the orphan sweeper (ADR 0007)
-  does not take over a deletion that is still in progress and delete without order.
-  The liveness record itself is excluded from the children (it carries the
-  `instance-uid` label too).
+  does not take over a deletion that is still in progress and delete without order:
+  when a pass starts, and at least once a minute while it deletes a wave, so a wave
+  of many slow Deletes cannot outlast the sweeper's 5-minute stale window.
+  The liveness record itself carries the `instance-uid` label too; it is left out
+  of the children by its name, not by a label. krop drops the liveness label from
+  every child it applies, so a template (possibly filled from consumer input)
+  cannot hide a child from deletion or make the sweeper take it for a record.
 - **A stuck child stays `Deleting`.** A child held by its own finalizer keeps the
   instance in `Deleting` for as long as it takes. There is no time-based
   escalation to a failure and no forcing past it.

@@ -126,10 +126,14 @@ On an instance with a deletion timestamp and the krop finalizer:
      caches the kind), the target's discovery decides: a kind served in another
      version is listed through that version (its objects are still stored); a kind
      served in no version counts as empty, so a removed CRD or binding cannot hold
-     the finalizer forever. The consumer target has no discovery client and counts
-     it as empty; its children carry an ownerReference. This is a change from
-     today. (Changed after review: counting every unserved GVK as empty skipped
-     children still stored under another version.)
+     the finalizer forever. Every target has discovery, the consumer's logical
+     cluster included. This is a change from today. (Changed after review:
+     counting every unserved GVK as empty skipped children still stored under
+     another version; the consumer's ownerReference reclaims its children, but not
+     in order.)
+   - The liveness record (it carries the `instance-uid` label too) is left out by
+     its name, and krop drops the liveness label from every child it applies.
+     (Changed after review: a label on a child can come from its template.)
 2. Read each child's wave from `delete-wave`. A missing, non-numeric or
    non-positive value counts as wave **0**, which is deleted after every positive
    wave is gone (children created before this change, until they are re-applied).
@@ -142,7 +146,8 @@ On an instance with a deletion timestamp and the krop finalizer:
 6. When a pass lists no child in any target: delete the liveness record, remove the
    finalizer. That is the only path that removes the finalizer.
 7. Every pass that still has children writes status (below), **refreshes the
-   liveness record**, and requeues.
+   liveness record** (when it starts, and at least once a minute while it deletes
+   a wave; changed after review), and requeues.
    - *Design call:* the orphan sweeper (`orphanStaleAfter` = 5m) deletes provider
      and host children with no order once a record goes stale. Deletion can now
      legitimately take longer than that (slow deprovisioning, a stuck child), so
