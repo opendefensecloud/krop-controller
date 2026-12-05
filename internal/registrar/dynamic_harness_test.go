@@ -265,6 +265,10 @@ func (h *dynamicHarness) startFn() supervisor.StartFunc {
 				if err != nil {
 					return ctrl.Result{}, err
 				}
+				// As cmd/controller: a deletion pass asks for its own short requeue.
+				if res.RequeueAfter > 0 {
+					return ctrl.Result{RequeueAfter: res.RequeueAfter}, nil
+				}
 				if res.Requeue {
 					return ctrl.Result{RequeueAfter: time.Second}, nil
 				}

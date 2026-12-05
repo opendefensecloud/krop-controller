@@ -2,7 +2,10 @@
 
 ## Status
 
-Accepted.
+Accepted. The finalizer path (2.) is refined by
+[ADR 0015](0015-ordered-instance-deletion.md): children are deleted in reverse
+waves, the finalizer stays until none is left, and deletion passes refresh the
+liveness record so the Sweeper does not take over a deletion in progress.
 
 ## Context
 

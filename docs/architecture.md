@@ -349,12 +349,14 @@ reconciler stops seeing the instance).
 flowchart TB
   subgraph normal["Normal delete (finalizer)"]
     D1["Instance deleted<br/>(DeletionTimestamp set)"]
-    D2["Reconciler: list children by instance-uid label<br/>in BOTH workspaces"]
-    D3["Delete consumer children (vw)<br/>+ ownerRef backstop"]
-    D4["Delete provider children (direct)"]
+    D2["Reconciler: list children by instance-uid label<br/>in every target (consumer, provider, host)"]
+    D3{"Children left?"}
+    D4["Delete the highest delete-wave<br/>across all targets<br/>status DELETING, refresh liveness, requeue 5s"]
     D5["Delete liveness record"]
     D6["Remove finalizer → object GC'd"]
-    D1 --> D2 --> D3 --> D4 --> D5 --> D6
+    D1 --> D2 --> D3
+    D3 -->|yes| D4 --> D2
+    D3 -->|no| D5 --> D6
   end
 
   subgraph orphan["Mid-life unbind (Sweeper)"]
@@ -371,7 +373,10 @@ Why two mechanisms are needed: Kubernetes owner references are
 workspace-local, so a consumer-workspace instance cannot own provider-workspace
 children. Provider children are therefore tracked by a **label set**
 (`instance-uid`, `consumer-cluster`, `blueprint`) and deleted by label on the
-finalizer path. The orphan sweep exists because an unbind removes the reconciler's
+finalizer path, in reverse dependency order: each child carries its node ID and
+kro's apply-order wave as annotations, and the highest wave across all targets is
+deleted and awaited before the next
+([ADR 0015](decisions/0015-ordered-instance-deletion.md)). The orphan sweep exists because an unbind removes the reconciler's
 visibility of the instance entirely: the provider-side **liveness record** (a
 labeled ConfigMap carrying `lastReconciled` and the provider-child GVKs) is the
 only provider-side handle left, and the Sweeper reclaims children whose record has

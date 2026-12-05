@@ -21,7 +21,9 @@ package controller_test
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,7 +35,11 @@ import (
 	apisv1alpha2 "github.com/kcp-dev/sdk/apis/apis/v1alpha2"
 	"github.com/kcp-dev/sdk/apis/core"
 	tenancyv1alpha1 "github.com/kcp-dev/sdk/apis/tenancy/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -193,6 +199,9 @@ var _ = Describe("M3 async cross-target reconcile", Ordered, func() {
 				if err != nil {
 					return ctrl.Result{}, err
 				}
+				if res.RequeueAfter > 0 {
+					return ctrl.Result{RequeueAfter: res.RequeueAfter}, nil
+				}
 				if res.Requeue {
 					return ctrl.Result{RequeueAfter: time.Second}, nil
 				}
@@ -316,4 +325,91 @@ var _ = Describe("M3 async cross-target reconcile", Ordered, func() {
 			return false, "no Ready condition on instance status"
 		}, wait.ForeverTestTimeout, 200*time.Millisecond, "instance Ready condition not persisted (served schema pruned status.conditions?)")
 	})
+
+	// ADR 0015: the consumer ConfigMap reads the provider AgentRequest, so it is in
+	// the higher wave and goes first; while it is held, the AgentRequest stays and
+	// the consumer sees the instance as DELETING, with the ref but no node name.
+	It("deletes the dependent consumer child before the provider AgentRequest and reports DELETING", func() {
+		cmGVK := schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}
+		arGVK := schema.GroupVersionKind{Group: "fulfil.krop.opendefense.cloud", Version: "v1alpha1", Kind: "AgentRequest"}
+		instGVK := schema.GroupVersionKind{Group: "krop.opendefense.cloud", Version: "v1alpha1", Kind: "KubernetesCluster"}
+		cmKey := client.ObjectKey{Namespace: "default", Name: "eu-cluster-config"}
+		arKey := client.ObjectKey{Namespace: "default", Name: kropengine.ProviderChildName(consumerWS.Spec.Cluster, "demo", "eu-agent")}
+		instKey := client.ObjectKey{Namespace: "default", Name: "demo"}
+		gone := func(path logicalcluster.Path, gvk schema.GroupVersionKind, key client.ObjectKey) bool {
+			u := &unstructured.Unstructured{}
+			u.SetGroupVersionKind(gvk)
+
+			return apierrors.IsNotFound(cli.Cluster(path).Get(ctx, key, u))
+		}
+
+		// Both children carry their node and wave; the dependent's wave is higher.
+		cm := &unstructured.Unstructured{}
+		cm.SetGroupVersionKind(cmGVK)
+		Expect(cli.Cluster(consumerPath).Get(ctx, cmKey, cm)).To(Succeed())
+		ar := &unstructured.Unstructured{}
+		ar.SetGroupVersionKind(arGVK)
+		Expect(cli.Cluster(providerPath).Get(ctx, arKey, ar)).To(Succeed())
+		Expect(cm.GetAnnotations()).To(HaveKeyWithValue(kropengine.AnnotationNodeID, "config"))
+		Expect(ar.GetAnnotations()).To(HaveKeyWithValue(kropengine.AnnotationNodeID, "agentRequest"))
+		cmWave, err := strconv.Atoi(cm.GetAnnotations()[kropengine.AnnotationDeleteWave])
+		Expect(err).NotTo(HaveOccurred())
+		arWave, err := strconv.Atoi(ar.GetAnnotations()[kropengine.AnnotationDeleteWave])
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cmWave).To(BeNumerically(">", arWave))
+
+		// Hold the consumer child so its wave cannot finish.
+		cm.SetFinalizers(append(cm.GetFinalizers(), "test.krop.opendefense.cloud/hold"))
+		Expect(cli.Cluster(consumerPath).Update(ctx, cm)).To(Succeed())
+
+		inst := &unstructured.Unstructured{}
+		inst.SetGroupVersionKind(instGVK)
+		Expect(cli.Cluster(consumerPath).Get(ctx, instKey, inst)).To(Succeed())
+		Expect(cli.Cluster(consumerPath).Delete(ctx, inst)).To(Succeed())
+
+		envtest.Eventually(GinkgoT(), func() (bool, string) {
+			got := &unstructured.Unstructured{}
+			got.SetGroupVersionKind(instGVK)
+			if err := cli.Cluster(consumerPath).Get(ctx, instKey, got); err != nil {
+				return false, err.Error()
+			}
+			state, _, _ := unstructured.NestedString(got.Object, "status", "state")
+			ready := meta.FindStatusCondition(readInstanceConditions(got), "Ready")
+			if state != "DELETING" || ready == nil || ready.Reason != "Deleting" || ready.Message != "deleting resources, ref "+string(inst.GetUID()) {
+				return false, fmt.Sprintf("state=%q ready=%+v", state, ready)
+			}
+
+			return true, ""
+		}, wait.ForeverTestTimeout, 200*time.Millisecond, "instance not reported as DELETING with its ref")
+
+		Consistently(func() bool {
+			return !gone(providerPath, arGVK, arKey) && !gone(consumerPath, instGVK, instKey)
+		}, 3*time.Second, 200*time.Millisecond).Should(BeTrue(), "provider AgentRequest or instance gone while the higher wave is held")
+
+		// Release the hold: the lower wave, then the instance, go.
+		Expect(cli.Cluster(consumerPath).Get(ctx, cmKey, cm)).To(Succeed())
+		cm.SetFinalizers(nil)
+		Expect(cli.Cluster(consumerPath).Update(ctx, cm)).To(Succeed())
+		envtest.Eventually(GinkgoT(), func() (bool, string) {
+			return gone(providerPath, arGVK, arKey) && gone(consumerPath, instGVK, instKey), "AgentRequest or instance still present"
+		}, wait.ForeverTestTimeout, 200*time.Millisecond, "deletion did not finish after the hold was released")
+	})
 })
+
+// readInstanceConditions decodes an instance's status.conditions.
+func readInstanceConditions(u *unstructured.Unstructured) []metav1.Condition {
+	raw, _, _ := unstructured.NestedSlice(u.Object, "status", "conditions")
+	out := make([]metav1.Condition, 0, len(raw))
+	for _, r := range raw {
+		m, ok := r.(map[string]any)
+		if !ok {
+			continue
+		}
+		var c metav1.Condition
+		if err := k8sruntime.DefaultUnstructuredConverter.FromUnstructured(m, &c); err == nil {
+			out = append(out, c)
+		}
+	}
+
+	return out
+}

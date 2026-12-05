@@ -34,6 +34,11 @@ const (
 	reasonApplyFailed = "ApplyFailed"
 	// reasonRoutingFailed: no applier or reader for the node's target.
 	reasonRoutingFailed = "RoutingFailed"
+	// reasonDeleting: the instance is being deleted; krop waits on the named
+	// nodes' children to go away (ADR 0015).
+	reasonDeleting = "Deleting"
+	// reasonDeletionFailed: deleting or listing a child failed (ADR 0015).
+	reasonDeletionFailed = "DeletionFailed"
 )
 
 // Values of status.state, kro's vocabulary so the STATE column reads the same as
@@ -42,6 +47,7 @@ const (
 	stateActive     = "ACTIVE"
 	stateInProgress = "IN_PROGRESS"
 	stateError      = "ERROR"
+	stateDeleting   = "DELETING"
 )
 
 // maxConditionMessage caps a condition message. An apply error can quote a whole

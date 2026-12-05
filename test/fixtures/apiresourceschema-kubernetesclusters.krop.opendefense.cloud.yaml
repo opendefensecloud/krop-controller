@@ -55,6 +55,12 @@ spec:
                 agentToken is the token resolved from the provider-target
                 AgentRequest's status, propagated cross-target into the instance.
               type: string
+            state:
+              description: |-
+                state backs the STATE column (ACTIVE / IN_PROGRESS / ERROR /
+                DELETING). Mirrors the state field kro's SynthesizeCRD generates;
+                without it kcp prunes the state the reconciler writes.
+              type: string
             conditions:
               description: |-
                 conditions surface the engine Result (Ready / Progressing) so a
