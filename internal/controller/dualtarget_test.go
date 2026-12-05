@@ -328,7 +328,7 @@ var _ = Describe("M3 async cross-target reconcile", Ordered, func() {
 
 	// ADR 0015: the consumer ConfigMap reads the provider AgentRequest, so it is in
 	// the higher wave and goes first; while it is held, the AgentRequest stays and
-	// the consumer sees the instance as DELETING, waiting on "config".
+	// the consumer sees the instance as DELETING, with the ref but no node name.
 	It("deletes the dependent consumer child before the provider AgentRequest and reports DELETING", func() {
 		cmGVK := schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}
 		arGVK := schema.GroupVersionKind{Group: "fulfil.krop.opendefense.cloud", Version: "v1alpha1", Kind: "AgentRequest"}
@@ -375,12 +375,12 @@ var _ = Describe("M3 async cross-target reconcile", Ordered, func() {
 			}
 			state, _, _ := unstructured.NestedString(got.Object, "status", "state")
 			ready := meta.FindStatusCondition(readInstanceConditions(got), "Ready")
-			if state != "DELETING" || ready == nil || ready.Reason != "Deleting" || ready.Message != "waiting on config" {
+			if state != "DELETING" || ready == nil || ready.Reason != "Deleting" || ready.Message != "deleting resources, ref "+string(inst.GetUID()) {
 				return false, fmt.Sprintf("state=%q ready=%+v", state, ready)
 			}
 
 			return true, ""
-		}, wait.ForeverTestTimeout, 200*time.Millisecond, "instance not reported as DELETING, waiting on config")
+		}, wait.ForeverTestTimeout, 200*time.Millisecond, "instance not reported as DELETING with its ref")
 
 		Consistently(func() bool {
 			return !gone(providerPath, arGVK, arKey) && !gone(consumerPath, instGVK, instKey)

@@ -224,6 +224,10 @@ func (f *deletionFixture) state() string {
 	return s
 }
 
+// deletingMsg is the Ready message of every deletion pass that waits: no node
+// names, only the ref (ADR 0015).
+const deletingMsg = "deleting resources, ref uid-1"
+
 var forbidden = apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "x", errors.New("denied by policy"))
 
 // failDeleteOf fails the Delete of the named object with err.
@@ -256,8 +260,8 @@ func TestDeletion_DeletesHighestWaveOnly(t *testing.T) {
 	if res.RequeueAfter != deletionRequeue {
 		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, deletionRequeue)
 	}
-	if reason, msg := f.ready(); reason != reasonDeleting || msg != "waiting on app" {
-		t.Fatalf("Ready = %s %q, want Deleting \"waiting on app\"", reason, msg)
+	if reason, msg := f.ready(); reason != reasonDeleting || msg != deletingMsg {
+		t.Fatalf("Ready = %s %q, want Deleting %q", reason, msg, deletingMsg)
 	}
 	if f.state() != stateDeleting {
 		t.Fatalf("status.state = %q, want DELETING", f.state())
@@ -280,8 +284,8 @@ func TestDeletion_TerminatingChildHoldsWave(t *testing.T) {
 	if !exists(t, f.provider, cmGVK, "record") {
 		t.Fatal("wave-1 child deleted while a wave-2 child is still terminating")
 	}
-	if reason, msg := f.ready(); reason != reasonDeleting || msg != "waiting on app" {
-		t.Fatalf("Ready = %s %q, want Deleting \"waiting on app\"", reason, msg)
+	if reason, msg := f.ready(); reason != reasonDeleting || msg != deletingMsg {
+		t.Fatalf("Ready = %s %q, want Deleting %q", reason, msg, deletingMsg)
 	}
 }
 
@@ -332,16 +336,16 @@ func TestDeletion_ConsumerDeleteFailureVerbatim(t *testing.T) {
 	if _, err := f.reconcile(); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if reason, msg := f.ready(); reason != reasonDeletionFailed || msg != "app: "+forbidden.Error() {
-		t.Fatalf("Ready = %s %q, want DeletionFailed %q", reason, msg, "app: "+forbidden.Error())
+	if reason, msg := f.ready(); reason != reasonDeletionFailed || msg != forbidden.Error() {
+		t.Fatalf("Ready = %s %q, want DeletionFailed %q", reason, msg, forbidden.Error())
 	}
 	if f.state() != stateDeleting {
 		t.Fatalf("status.state = %q, want DELETING", f.state())
 	}
 }
 
-// An error from the provider workspace names the node and the class of failure
-// only: no child object name, no raw text (ADR 0014).
+// An error from the provider workspace shows the class of failure and the ref
+// only: no node, no child object name, no raw text (ADR 0014, ADR 0015).
 func TestDeletion_ProviderDeleteFailureIsClassified(t *testing.T) {
 	const childName = "cluster1-demo-record"
 	f := newDeletionFixture(t, nil, []client.Object{mkChild(cmGVK, childName, "record", 1)},
@@ -351,7 +355,7 @@ func TestDeletion_ProviderDeleteFailureIsClassified(t *testing.T) {
 		t.Fatalf("reconcile: %v", err)
 	}
 	reason, msg := f.ready()
-	if want := "record: the provider could not delete the resource (Forbidden), ref uid-1"; reason != reasonDeletionFailed || msg != want {
+	if want := "the provider could not delete a resource (Forbidden), ref uid-1"; reason != reasonDeletionFailed || msg != want {
 		t.Fatalf("Ready = %s %q, want DeletionFailed %q", reason, msg, want)
 	}
 }
@@ -389,7 +393,7 @@ func TestDeletion_ListFailureDeletesNothing(t *testing.T) {
 	}
 }
 
-// Children applied before ADR 0015 have no wave: they go last, unnamed.
+// Children applied before ADR 0015 have no wave: they go last.
 func TestDeletion_UnannotatedChildrenLast(t *testing.T) {
 	f := newDeletionFixture(t,
 		[]client.Object{mkChild(cmGVK, "app", "app", 1), mkChild(cmGVK, "old", "", 0, "test/hold")}, nil,
@@ -401,15 +405,15 @@ func TestDeletion_UnannotatedChildrenLast(t *testing.T) {
 	if exists(t, f.consumer, cmGVK, "app") || !exists(t, f.consumer, cmGVK, "old") {
 		t.Fatal("want the annotated child deleted first and the unannotated one kept")
 	}
-	if _, msg := f.ready(); msg != "waiting on app" {
-		t.Fatalf("Ready message = %q, want \"waiting on app\"", msg)
+	if _, msg := f.ready(); msg != deletingMsg {
+		t.Fatalf("Ready message = %q, want %q", msg, deletingMsg)
 	}
 
 	if _, err := f.reconcile(); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if _, msg := f.ready(); msg != "waiting on remaining resources" {
-		t.Fatalf("Ready message = %q, want \"waiting on remaining resources\"", msg)
+	if _, msg := f.ready(); msg != deletingMsg {
+		t.Fatalf("Ready message = %q, want %q", msg, deletingMsg)
 	}
 }
 

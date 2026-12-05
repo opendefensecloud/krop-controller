@@ -262,7 +262,7 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, consumerClient clien
 
 		return kropengine.Result{RequeueAfter: deletionRequeue}, nil
 	}
-	r.writeDeletionStatus(ctx, consumerClient, inst, reasonDeleting, waitingMessage(inWave))
+	r.writeDeletionStatus(ctx, consumerClient, inst, reasonDeleting, deletingMessage(instanceUID))
 	r.refreshLiveness(ctx, clusterName, instanceUID)
 
 	return kropengine.Result{RequeueAfter: deletionRequeue}, nil
@@ -325,25 +325,16 @@ func (r *Reconciler) deleteWave(ctx context.Context, consumerClient client.Clien
 	return first
 }
 
-// nodeName names a child's node in a message; a child applied before ADR 0015
-// has none.
-func nodeName(c ownedChild) string {
-	if c.node == "" {
-		return "a resource"
-	}
-
-	return c.node
-}
-
-// deleteFailureMessage describes a failed Delete for the consumer (ADR 0014):
-// the API error as is for a consumer child, the node and the class of failure
-// for a provider or host child.
+// deleteFailureMessage describes a failed Delete for the consumer: the API
+// error as is for a consumer child (ADR 0014), the class of failure and the
+// ref for a provider or host child. Deletion messages name no node (ADR 0015):
+// the ref leads the provider to the child.
 func (r *Reconciler) deleteFailureMessage(c ownedChild, err error, instanceUID string) string {
 	if c.target == kropengine.TargetConsumer {
-		return nodeName(c) + ": " + err.Error()
+		return err.Error()
 	}
 
-	return nodeName(c) + ": the provider could not delete the resource" + statusReason(err) + ", ref " + instanceUID
+	return "the provider could not delete a resource" + statusReason(err) + ", ref " + instanceUID
 }
 
 // listFailureMessage describes a failed child list for the consumer, as
@@ -356,8 +347,8 @@ func (r *Reconciler) listFailureMessage(f *listFailure, instanceUID string) stri
 	return "the provider could not list its resources" + statusReason(f.err) + ", ref " + instanceUID
 }
 
-// waitingNodes returns the distinct, sorted node IDs of the wave's children;
-// children applied before ADR 0015 have none.
+// waitingNodes returns the distinct, sorted node IDs of the wave's children,
+// for the log only; children applied before ADR 0015 have none.
 func waitingNodes(inWave []ownedChild) []string {
 	var nodes []string
 	for _, c := range inWave {
@@ -370,14 +361,11 @@ func waitingNodes(inWave []ownedChild) []string {
 	return nodes
 }
 
-// waitingMessage is the Ready message while krop waits on a wave.
-func waitingMessage(inWave []ownedChild) string {
-	nodes := waitingNodes(inWave)
-	if len(nodes) == 0 {
-		return "waiting on remaining resources"
-	}
-
-	return "waiting on " + strings.Join(nodes, ", ")
+// deletingMessage is the Ready message while krop waits on a wave. It names no
+// node: the nodes of each wave would show how the provider built the offering
+// (ADR 0015). The ref finds the instance's children and the deletion log lines.
+func deletingMessage(instanceUID string) string {
+	return "deleting resources, ref " + instanceUID
 }
 
 // writeDeletionStatus sets the Ready condition and status.state of a deleting
