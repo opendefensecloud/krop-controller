@@ -108,12 +108,21 @@ node's child has been deleted but is held by its own finalizer (a cloud resource
 still deprovisioning, or a controller that is down), so its wave never finishes and
 lower waves wait.
 
+The held child can be in any target: the consumer workspace, the provider
+workspace, or the host cluster (`${HOST_CLUSTER}` below, only when the blueprint
+routes children there). Look in each:
+
 ```sh
-# Find the instance UID, then the named node's children in each target:
+# Find the instance UID:
 kubectl --context ${CONSUMER_WORKSPACE} get <kind> <name> -o jsonpath='{.metadata.uid}'
-kubectl --context ${PROVIDER_WORKSPACE} get <child-kind> -A \
-  -l krop.opendefense.cloud/instance-uid=<uid> \
-  -o custom-columns=NAME:.metadata.name,NODE:.metadata.annotations.krop\.opendefense\.cloud/node-id,WAVE:.metadata.annotations.krop\.opendefense\.cloud/delete-wave,FINALIZERS:.metadata.finalizers,DELETING:.metadata.deletionTimestamp
+# Then list the named node's children in each target. Keep the columns in
+# quotes: the shell would otherwise strip the backslashes that escape the dots
+# in the annotation keys, and NODE and WAVE would show <none>.
+COLS='custom-columns=NAME:.metadata.name,NODE:.metadata.annotations.krop\.opendefense\.cloud/node-id,WAVE:.metadata.annotations.krop\.opendefense\.cloud/delete-wave,FINALIZERS:.metadata.finalizers,DELETING:.metadata.deletionTimestamp'
+for ctx in ${CONSUMER_WORKSPACE} ${PROVIDER_WORKSPACE} ${HOST_CLUSTER}; do
+  kubectl --context "$ctx" get <child-kind> -A \
+    -l krop.opendefense.cloud/instance-uid=<uid> -o "$COLS"
+done
 ```
 
 Fix / checks:

@@ -215,6 +215,13 @@ deleting, the instance shows `status.state: DELETING` and `Ready=False` reason
 ([ADR 0015](decisions/0015-ordered-instance-deletion.md)). Children are found by an
 **instance-UID label** (owner references cannot cross workspaces).
 
+**After upgrading.** Children applied by a krop version without ordered deletion
+have no `delete-wave` annotation until their next apply (within about 30s for a
+live instance). Until then they count as wave 0 and are deleted together, after
+every annotated child, so reverse order among them is not guaranteed. An instance
+deleted right after the upgrade can therefore lose a dependent and its dependency
+in the same pass.
+
 Deletion passes refresh the liveness record (below), so the Sweeper never takes
 over a deletion that is still in progress. A child stuck behind its own finalizer
 keeps the instance in `DELETING` indefinitely; see

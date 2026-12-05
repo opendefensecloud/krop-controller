@@ -80,9 +80,10 @@ and are found by the `instance-uid` label (ADR 0007).
 
 1. **Stamp node ID and wave on each child at apply time (chosen).** Each applied child
    gets `krop.opendefense.cloud/node-id` and `krop.opendefense.cloud/delete-wave`
-   annotations. Deletion reads only the children. Works when the blueprint changed
-   or lost a node after the children were applied; the sweeper can reuse it without
-   a graph. Costs a metadata change on every child (lands on the next re-apply).
+   annotations. Deletion reads the order from the children, so it stays right when
+   the blueprint changed after the children were applied; the sweeper can reuse it
+   without a graph. (Which kinds to list still comes from the current graph, as in
+   prune and the sweeper today.) Costs a metadata change on every child (lands on the next re-apply).
 2. **Stamp only the node ID, look the wave up in the current graph at delete time.**
    One annotation fewer, but wrong order after a blueprint change and no wave for
    children of a removed node; the sweeper has no graph.
@@ -119,10 +120,15 @@ On an instance with a deletion timestamp and the krop finalizer:
    - If any list fails, the pass deletes **nothing** in any target (waves are
      global, so a partial inventory could pick the wrong wave) and reports
      `DeletionFailed` with the same classification as a rejected `Delete`.
-   - *Design call:* a GVK the target no longer serves (`meta.IsNoMatchError`, or
-     `NotFound` on the List while the REST mapper still caches the kind) counts as
-     empty rather than failing the list, so a removed CRD or binding
-     cannot hold the finalizer forever. This is a change from today.
+   - *Design call:* when a List fails because the target no longer serves the GVK
+     (`meta.IsNoMatchError`, or `NotFound` on the List while the REST mapper still
+     caches the kind), the target's discovery decides: a kind served in another
+     version is listed through that version (its objects are still stored); a kind
+     served in no version counts as empty, so a removed CRD or binding cannot hold
+     the finalizer forever. The consumer target has no discovery client and counts
+     it as empty; its children carry an ownerReference. This is a change from
+     today. (Changed after review: counting every unserved GVK as empty skipped
+     children still stored under another version.)
 2. Read each child's wave from `delete-wave`. A missing, non-numeric or
    non-positive value counts as wave **0**, which is deleted after every positive
    wave is gone (children created before this change, until they are re-applied).
@@ -206,7 +212,8 @@ envtest (Ginkgo/Gomega), alongside the existing `internal/controller` suites:
   ref; the node ID is named, but no child object name or raw error text from the
   provider workspace or the host appears;
 - a failed list in one target deletes nothing in any target and reports
-  `DeletionFailed`; an unserved GVK counts as empty;
+  `DeletionFailed`; a kind served in no version counts as empty, one still
+  served in another version is listed through it;
 - the liveness record's `lastReconciled` advances on deletion passes;
 - a child without the annotations is deleted in wave 0, after the others;
 - unit tests for wave selection (highest wave, fallback to 0, garbage values).

@@ -32,8 +32,10 @@ kro's algorithm, not its code.
   `krop.opendefense.cloud/node-id` (the blueprint resource ID) and
   `krop.opendefense.cloud/delete-wave` (kro's `graph.ApplyOrders` wave for the node;
   dependents get higher waves). Annotations, not labels: krop never selects by node,
-  and label values are capped at 63 characters. Deletion reads only the children, so
-  it works after a blueprint change or a removed node, and without evaluating CEL.
+  and label values are capped at 63 characters. Deletion reads each child's wave
+  from the child, so the order holds after a blueprint change and without
+  evaluating CEL. Which kinds to list still comes from the current graph (see
+  Consequences).
 - **Delete wave by wave, across all targets.** Each deletion pass lists the
   instance's children in every target, takes the **highest wave across all
   targets** (a consumer child can depend on a provider child), deletes the children
@@ -53,9 +55,13 @@ kro's algorithm, not its code.
     `ref <instance UID>` (ADR 0014).
   `Progressing` and the blueprint's status fields keep their last value.
 - **A failed list deletes nothing.** Without every target's children the highest
-  wave is unknown. A kind a target no longer serves (NoMatch, or NotFound while the
-  REST mapper still caches it) counts as empty, so a removed CRD or binding cannot
-  hold the finalizer forever.
+  wave is unknown. When a List fails because the target no longer serves the kind
+  in that version (NoMatch, or NotFound while the REST mapper still caches it),
+  the target's discovery decides: a kind served in another version is listed
+  through that version, since its objects are still stored; a kind served in no
+  version counts as empty, so a removed CRD or binding cannot hold the finalizer
+  forever. The consumer target has no discovery client and counts it as empty;
+  its children are reclaimed through their ownerReference.
 - **A failed pass is logged, not returned.** The raw error goes to the controller
   log at the default level with the instance UID (the status's `ref`), and the pass
   is retried after 5s. Returning it would put the instance under controller-runtime's
@@ -97,5 +103,10 @@ to a failure after a grace period, or skipping the stuck node (possible follow-u
   host children still go in waves. Accepted and documented, not fixed.
 - Prune and the orphan sweeper still delete without order; the wave annotation lets
   them adopt it later without a graph.
+- **Kinds come from the current graph.** Deletion, prune and the sweeper list only
+  the child kinds of the blueprint as it is now. If a blueprint change removes the
+  last node of a kind, existing children of that kind are found by none of them.
+  This predates this decision. kro avoids it by recording the applied kinds in its
+  ApplySet inventory; krop could record them the same way (possible follow-up).
 - A consumer that unbinds the export in the middle of a deletion still falls back to
   the unordered sweep, as before.

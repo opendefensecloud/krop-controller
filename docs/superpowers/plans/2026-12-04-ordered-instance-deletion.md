@@ -19,7 +19,7 @@
 - `DeletionFailed` text: consumer target → `<node>: <API error text>`; provider/host → `<node>: the provider could not delete the resource (<StatusReason>), ref <uid>`. List failures: consumer → `cannot list resources: <API error text>`; provider/host → `the provider could not list its resources (<StatusReason>), ref <uid>`. A child without `node-id` is named `a resource`.
 - `Progressing` is not touched during deletion; other status fields keep their value.
 - A failed list in any target → delete nothing in any target this pass.
-- `meta.IsNoMatchError` on a list → that GVK counts as empty.
+- `meta.IsNoMatchError` (or `NotFound`) on a list → the target's discovery decides: served in another version → list through it; served in none → that GVK counts as empty (added after review).
 - Deletion passes with children left refresh the liveness record and requeue after `5s`.
 - Messages go through the existing `truncate`. No AI attribution; Conventional Commits; user commits via `gitcs` (never commit autonomously).
 
@@ -96,15 +96,15 @@
   - `TestDeletion_TerminatingChildHoldsWave`: wave-2 child has finalizer `test/hold` → two passes: wave-1 child never deleted; message names the wave-2 node.
   - `TestDeletion_RemovesFinalizerWhenEmpty`: no children → finalizer removed, liveness record deleted, no status write needed.
   - `TestDeletion_RefreshesLiveness`: children left → liveness record exists with `lastReconciled` set after the pass.
-  - `TestDeletion_ConsumerDeleteFailureVerbatim`: consumer Delete returns Forbidden → error returned; Ready `DeletionFailed`, message `<node>: <forbidden text>`; state `DELETING`.
+  - `TestDeletion_ConsumerDeleteFailureVerbatim`: consumer Delete returns Forbidden → no error returned, `RequeueAfter == 5s`; Ready `DeletionFailed`, message `<node>: <forbidden text>`; state `DELETING`.
   - `TestDeletion_ProviderDeleteFailureIsClassified`: provider Delete returns Forbidden → message exactly `<node>: the provider could not delete the resource (Forbidden), ref uid-1`; message does not contain the provider child's name.
   - `TestDeletion_SiblingsDeletedDespiteOneFailure`: two children in the wave, one Delete fails → the other is deleted.
   - `TestDeletion_ListFailureDeletesNothing`: provider List Forbidden, consumer child present → consumer child untouched; `DeletionFailed` `the provider could not list its resources (Forbidden), ref uid-1`.
   - `TestDeletion_UnannotatedChildrenLast`: annotated wave-1 + unannotated → first pass deletes only the annotated one; message `waiting on <node>`; second pass deletes the unannotated, message `waiting on remaining resources` only while it remains (held by finalizer).
   - `TestDeletion_BlueprintOwnedStateKept`: graph whose instance status template declares `state` → `status.state` unchanged, conditions still updated.
 - [ ] **Step 2:** `go test ./internal/controller/ -run Deletion` → FAIL.
-- [ ] **Step 3:** Implement `reconcileDeletion`: list → (list failure → status `DeletionFailed`, return err) → empty → delete liveness record, remove finalizer (Update), return → else delete non-terminating children of highest wave in a stable order (target, gvk, namespace, name), continue past failures, keep first error; log `deleted children` per target (existing `deletedChildren` helper); write status; refresh liveness record (error returned after status write); return `Result{RequeueAfter: deletionRequeue}` and the first delete error wrapped as `instance <uid>: ...`.
-- [ ] **Step 4:** `main.go`: `if res.RequeueAfter > 0 { return ctrl.Result{RequeueAfter: res.RequeueAfter}, nil }` before the existing `res.Requeue` branch. Note: an error return wins (controller-runtime backoff).
+- [ ] **Step 3:** Implement `reconcileDeletion`: list → (list failure → status `DeletionFailed`, log `deletion pass failed` at the default level, refresh liveness, return `Result{RequeueAfter: deletionRequeue}` with a nil error) → empty → delete liveness record, remove finalizer (Update), return → else delete non-terminating children of highest wave in a stable order (target, gvk, namespace, name), continue past failures, keep first error; log `deleted children` per target (existing `deletedChildren` helper); a delete failure → status `DeletionFailed`, logged and liveness refreshed as for a list failure; otherwise write status `Deleting` and refresh the liveness record (a failed refresh is logged); always return `Result{RequeueAfter: deletionRequeue}` with a nil error. (Changed after the final review: returning errors put a failing deletion under controller-runtime backoff, which outgrows the sweeper's 5m stale window. See ADR 0015.)
+- [ ] **Step 4:** `main.go`: `if res.RequeueAfter > 0 { return ctrl.Result{RequeueAfter: res.RequeueAfter}, nil }` before the existing `res.Requeue` branch. Deletion passes never return an error, so the 5s requeue always applies.
 - [ ] **Step 5:** `go test ./internal/... ./cmd/...` → PASS; `make lint` → clean.
 - [ ] **Step 6:** Stage; propose `gitcs 'feat(controller): delete instance children in reverse waves and report progress'`.
 
