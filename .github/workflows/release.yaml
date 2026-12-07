@@ -53,6 +53,9 @@ jobs:
       - name: Run tests
         run: make test
 
+      # Release artefacts go to dist/, not bin/: `make test` installs its
+      # tools (kcp, ginkgo, ...) under bin/, and everything in the artefact
+      # directory is checksummed, signed and uploaded.
       - name: Build binaries
         run: |
           VERSION=${GITHUB_REF#refs/tags/}
@@ -62,20 +65,21 @@ jobs:
             for arch in amd64 arm64; do
               CGO_ENABLED=0 GOOS=${os} GOARCH=${arch} \
                 go build -ldflags "${LDFLAGS}" \
-                -o bin/krop-controller-${os}-${arch} ./cmd/controller
+                -o dist/krop-controller-${os}-${arch} ./cmd/controller
             done
           done
 
       - name: Create checksums
         run: |
-          find bin -type f ! -name checksums.txt | sort | xargs sha256sum > bin/checksums.txt
+          cd dist
+          sha256sum krop-controller-* > checksums.txt
 
       - name: Attest build provenance
         # actions/attest defaults to SLSA build provenance when no sbom-path or
         # predicate input is given.
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: 'bin/krop-controller-*' # binaries only; runs before signing so bundles are not yet present
+          subject-path: 'dist/krop-controller-*' # binaries only; runs before signing so bundles are not yet present
 
       # After checksums and provenance, so both keep covering the binaries
       # only; the signing step below bundles the SBOMs like every other asset.
@@ -83,7 +87,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sboms
-          path: bin
+          path: dist
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -92,7 +96,7 @@ jobs:
         env:
           COSIGN_EXPERIMENTAL: 1
         run: |
-          cd bin
+          cd dist
           for f in *; do
             [ -f "$f" ] || continue
             case "$f" in *.sigstore.json) continue ;; esac
@@ -120,7 +124,7 @@ jobs:
           # Re-runs land on the existing draft; uploading to a draft is still
           # allowed, only published releases are immutable.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" bin/* --clobber
+            gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" bin/* --draft --generate-notes "${prerelease[@]}"
+            gh release create "$TAG" dist/* --draft --generate-notes "${prerelease[@]}"
           fi
