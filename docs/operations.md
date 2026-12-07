@@ -184,7 +184,8 @@ leader election runs multiple active managers and is unsupported.
   | Blueprint `.status` | `Ready=False` reason `BuildFailed` / `PublishFailed` / `ClaimIdentityUnresolved` / `HashFailed` | publish failed; read `.message` |
   | Instance `.status` | `Ready` | `True` when every included child passed readiness. When `False`, the reason says what the consumer does about it: `InProgress` (wait), `ReferenceNotFound`, `ReferenceFailed`, `ApplyFailed`, `EvaluationFailed`, `RoutingFailed` |
   | Instance `.status` | `Progressing` | `True` while still converging; the message is only the share of ready nodes, e.g. `33%` |
-  | Instance `.status.state` | — | `ACTIVE` (ready), `IN_PROGRESS`, or `ERROR` when a retry will not help (the STATE column). A blueprint that maps `status.state` in its `schema.status` sets it instead, with its own values and meaning; read `Ready` for health then |
+  | Instance `.status.state` | — | `ACTIVE` (ready), `IN_PROGRESS`, or `ERROR` when a retry will not help (the STATE column); `DELETING` from the moment the instance is deleted until it is gone. A blueprint that maps `status.state` in its `schema.status` sets it instead, with its own values and meaning; read `Ready` for health then |
+  | Instance `.status` (deleting) | `Ready=False` reason `Deleting` / `DeletionFailed` | `Deleting`: krop waits on the instance's children to go, message `deleting resources, ref <instance UID>`. `DeletionFailed`: deleting or listing a child was refused; same message rules as below, but deletion messages never name a node ([ADR 0015](decisions/0015-ordered-instance-deletion.md)) |
 
   krop writes this status on every pass, including failed ones. The `Ready` message
   passes the consumer's own errors through; for anything from the provider workspace
@@ -204,10 +205,36 @@ krop reclaims children through **two** mechanisms
 ### 1. Instance-delete GC (the common path)
 
 Each instance carries a **finalizer**. On delete, the reconciler deletes the
-instance's labeled children in **both** workspaces (consumer-target via the vw;
-provider-target via the controller's own client) and then removes the finalizer.
-Provider children are found by an **instance-UID label** (owner references cannot
-cross workspaces), consumer children by label within the consumer workspace.
+instance's labeled children in the consumer workspace (via the vw), the provider
+workspace and, when configured, the host cluster, in **reverse dependency order**:
+every child carries the `krop.opendefense.cloud/delete-wave` annotation, and each
+pass deletes only the highest remaining wave across all targets, then requeues
+after 5s. The finalizer is removed only once no child is left anywhere. While
+deleting, the instance shows `status.state: DELETING` and `Ready=False` reason
+`Deleting` with `ref <instance UID>`, but no node names
+([ADR 0015](decisions/0015-ordered-instance-deletion.md)). Children are found by an
+**instance-UID label** (owner references cannot cross workspaces).
+
+**After upgrading.** Children applied by a krop version without ordered deletion
+have no `delete-wave` annotation until their next apply (within about 30s for a
+live instance). Until then they count as wave 0: they are deleted after every
+child with a positive wave, together with any child stamped wave 0, so reverse
+order among them is not guaranteed. An instance
+deleted right after the upgrade can therefore lose a dependent and its dependency
+in the same pass.
+
+Deletion passes refresh the liveness record (below) when they start and at least
+once a minute while deleting, so the Sweeper never takes over a deletion that is
+still in progress. A child stuck behind its own finalizer
+keeps the instance in `DELETING` indefinitely; see
+[troubleshooting](guides/troubleshooting.md#instance-stuck-in-deleting).
+
+**Foreground cascade.** Consumer children carry an ownerReference to the instance.
+A consumer that deletes with `propagationPolicy: Foreground`
+(`kubectl delete --cascade=foreground`, or a GitOps tool set that way) has kcp's
+garbage collector delete all consumer children at once, regardless of krop's
+finalizer; provider and host children still go in waves. Use the default
+(background) propagation to keep the order.
 
 ### 2. The orphan sweep (mid-life unbind)
 

@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -50,6 +51,7 @@ import (
 	mcbuilder "sigs.k8s.io/multicluster-runtime/pkg/builder"
 	mccontroller "sigs.k8s.io/multicluster-runtime/pkg/controller"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
+	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 
 	kropv1alpha1 "go.opendefense.cloud/krop-controller/api/v1alpha1"
@@ -246,6 +248,12 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("provider client: %w", err)
 	}
+	// Discovery per target lets the deletion pass tell a removed child kind from
+	// a removed API version (ADR 0015).
+	childDiscovery := map[kropengine.Target]discovery.DiscoveryInterface{}
+	if childDiscovery[kropengine.TargetProvider], err = discovery.NewDiscoveryClientForConfig(cfg); err != nil {
+		return fmt.Errorf("provider discovery client: %w", err)
+	}
 
 	// Resolve the host-cluster client used for host-target children. An explicit
 	// --host-kubeconfig is loaded (and a load error is fatal); otherwise fall back
@@ -278,6 +286,9 @@ func run() error {
 		hostClient, err = client.New(hostCfg, client.Options{Scheme: hostScheme})
 		if err != nil {
 			return fmt.Errorf("host client: %w", err)
+		}
+		if childDiscovery[kropengine.TargetHost], err = discovery.NewDiscoveryClientForConfig(hostCfg); err != nil {
+			return fmt.Errorf("host discovery client: %w", err)
 		}
 		entryLog.Info("host target enabled")
 	}
@@ -369,6 +380,17 @@ func run() error {
 			InstanceGVK:    sb.gvk,
 			BlueprintName:  exportName,
 			Routing:        sb.routing,
+			Discovery:      childDiscovery,
+			// Built on demand: only a deletion pass whose List of a consumer child
+			// kind fails as unserved asks the consumer's logical cluster.
+			ConsumerDiscovery: func(ctx context.Context, clusterName string) (discovery.DiscoveryInterface, error) {
+				cl, err := imgr.GetCluster(ctx, multicluster.ClusterName(clusterName))
+				if err != nil {
+					return nil, err
+				}
+
+				return discovery.NewDiscoveryClientForConfig(cl.GetConfig())
+			},
 		}
 
 		reconcileFn := mcreconcile.Func(func(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
@@ -383,6 +405,9 @@ func run() error {
 			}
 			// The reconciler logs why the pass ended at V(1) (ADR 0013); nothing is
 			// logged here so the default level stays quiet.
+			if res.RequeueAfter > 0 {
+				return ctrl.Result{RequeueAfter: res.RequeueAfter}, nil
+			}
 			if res.Requeue {
 				return ctrl.Result{RequeueAfter: requeueInterval}, nil
 			}

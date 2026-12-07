@@ -136,13 +136,17 @@ func NewLabelingApplier(inner Applier, labels map[string]string) *LabelingApplie
 	return &LabelingApplier{inner: inner, labels: labels}
 }
 
-// Apply merges the labels onto a copy of obj (preserving existing labels) and delegates.
+// Apply merges the labels onto a copy of obj (preserving existing labels) and
+// delegates. The liveness label is dropped: it marks krop's own record, and a
+// template (possibly filled from consumer input) must not make a child look
+// like one.
 func (l *LabelingApplier) Apply(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	out := obj.DeepCopy()
 	merged := out.GetLabels()
 	if merged == nil {
 		merged = map[string]string{}
 	}
+	delete(merged, LabelLiveness)
 	maps.Copy(merged, l.labels)
 	out.SetLabels(merged)
 

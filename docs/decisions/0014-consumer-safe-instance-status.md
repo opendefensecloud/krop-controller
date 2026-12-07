@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted.
+Accepted. [ADR 0015](0015-ordered-instance-deletion.md) adds the `DELETING`
+state and the `Deleting` / `DeletionFailed` reasons for an instance being deleted,
+whose messages name no node.
 
 ## Context
 
