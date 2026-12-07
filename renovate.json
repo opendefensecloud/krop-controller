@@ -23,9 +23,17 @@
       "groupSlug": "go-version"
     },
     {
-      "description": "kcp (sdk 0.33) and multicluster-provider don't support Kubernetes 0.37 yet. controller-runtime and multicluster-runtime 0.25 and controller-tools 0.24 require it, so they are held too. Lift all four rules together.",
+      "description": "Stay on kcp 0.33 and Kubernetes 1.36 until both move together. kcp sdk 0.34 and multicluster-provider 0.10 require Kubernetes 0.37, and so do controller-runtime and multicluster-runtime 0.25 and controller-tools 0.24. Lift all five rules together.",
       "matchPackageNames": ["/^k8s\\.io/(api|apimachinery|apiextensions-apiserver|apiserver|client-go|component-base)$/"],
       "allowedVersions": "<0.37.0"
+    },
+    {
+      "matchPackageNames": ["github.com/kcp-dev/sdk", "github.com/kcp-dev/sdk/cmd/apigen"],
+      "allowedVersions": "<0.34.0"
+    },
+    {
+      "matchPackageNames": ["github.com/kcp-dev/multicluster-provider", "github.com/kcp-dev/multicluster-provider/client"],
+      "allowedVersions": "<0.10.0"
     },
     {
       "matchPackageNames": ["sigs.k8s.io/controller-runtime", "sigs.k8s.io/multicluster-runtime"],
