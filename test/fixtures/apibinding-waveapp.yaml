@@ -1,0 +1,12 @@
+# Binds the waveapp export (test/fixtures/blueprint-waveapp-rgd.yaml). The
+# blueprint has no consumer children, so the export has no permission claims.
+apiVersion: apis.kcp.io/v1alpha2
+kind: APIBinding
+metadata:
+  name: waveapps
+spec:
+  reference:
+    export:
+      # ${PROVIDER_PATH} is substituted by the test with the provider workspace path.
+      path: ${PROVIDER_PATH}
+      name: waveapps.krop.opendefense.cloud

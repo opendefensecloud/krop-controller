@@ -1,0 +1,39 @@
+# test/fixtures/blueprint-waveapp-rgd.yaml
+# Orphan sweep e2e blueprint (ADR 0016): two PROVIDER children in two delete
+# waves. `dependent` (a ConfigMap) reads `base` (an AgentRequest), so it is
+# applied after `base` and deleted before it. The provider ConfigMap kind also
+# makes the sweeper list ConfigMaps by the instance-uid label, which finds the
+# liveness record too: the sweep must not delete it as a child.
+# Nothing waits on a status, so every pass is complete and ready.
+apiVersion: krop.opendefense.cloud/v1alpha1
+kind: ResourceGraphDefinition
+metadata:
+  name: waveapp
+spec:
+  schema:
+    apiVersion: v1alpha1
+    kind: WaveApp
+    group: krop.opendefense.cloud
+    spec:
+      region: string
+  resources:
+    - id: base
+      target: provider
+      template:
+        apiVersion: fulfil.krop.opendefense.cloud/v1alpha1
+        kind: AgentRequest
+        metadata:
+          name: ${schema.spec.region}-base
+          namespace: default
+        spec:
+          region: ${schema.spec.region}
+    - id: dependent
+      target: provider
+      template:
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: ${schema.spec.region}-dependent
+          namespace: default
+        data:
+          base: ${base.metadata.name}
