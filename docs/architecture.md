@@ -427,12 +427,17 @@ sequenceDiagram
     Sw->>Sw: restart the grace period (act on nothing for stale-after)
   end
   loop each record older than stale-after
-    Sw->>PW: find the export's APIExportEndpointSlice
-    alt no slice (the blueprint was deleted)
-      Sw->>Sw: unserved
-    else a slice without endpoints
+    Sw->>PW: find the export's APIExportEndpointSlices (default and partitions)
+    alt no slice
+      Sw->>PW: get the APIExport
+      alt NotFound (the blueprint was deleted)
+        Sw->>Sw: unserved
+      else exists, or the get fails
+        Sw->>Sw: unproven
+      end
+    else slices without endpoints
       Sw->>Sw: unproven
-    else for each endpoint URL
+    else for each endpoint URL of every slice
       Sw->>VW: GET /clusters/{cluster}/apis/{group}/{version}/namespaces/{ns}/{plural}/{name}
       alt 200, same UID
         VW-->>Sw: alive
@@ -440,10 +445,11 @@ sequenceDiagram
         VW-->>Sw: superseded (recreated under the same name)
       else 404 NotFound for this name
         Sw->>VW: GET .../{plural} (list, all pages)
-        VW-->>Sw: gone here, if the list answers 200 without the UID
-      else 403
-        VW-->>Sw: not served here (no proof either way)
-      else 5xx, timeout, connection error, anything else
+        VW-->>Sw: gone here, if a well-formed list has neither the UID nor the name
+        VW-->>Sw: superseded, if the list has the name with another UID
+      else 403 (another shard, or broken authz on the serving one)
+        VW-->>Sw: unclear
+      else 5xx, timeout, connection error, a 200 that is no list, anything else
         VW-->>Sw: unclear
       end
     end
@@ -451,7 +457,7 @@ sequenceDiagram
       Sw->>Sw: keep
     else any endpoint: superseded
       Sw->>PW: delete the record only (the children belong to the new instance)
-    else gone on ≥1 endpoint, nothing unclear, on two passes in a row
+    else gone on every endpoint, on two passes in a row
       Sw->>PW: read the record again, unchanged?
       Sw->>PW: mark it: sweepStartedAt, sweepBasis=proof
       Sw->>Sw: start the sweep (below)
@@ -479,8 +485,8 @@ sequenceDiagram
     Sw->>Host: list host children by instance-uid
     alt children left
       Sw->>PW: read the record again: unchanged since it was listed? (else stop)
-      Sw->>PW: delete the provider children of the highest wave
-      Sw->>Host: delete the host children of the highest wave
+      Sw->>PW: delete the provider children of the highest wave (each only if unchanged since listed)
+      Sw->>Host: delete the host children of the highest wave (each only if unchanged since listed)
       Note over Sw: a child still terminating keeps its wave open,<br/>a rejected Delete is retried, lower waves wait
     else no child left
       Sw->>PW: delete the record (only if unchanged)
@@ -488,6 +494,9 @@ sequenceDiagram
   end
   Note over Sw,PW: If the reconciler writes the record meanwhile (the instance is alive after all),<br/>the mark is gone and the sweep stops.
 ```
+
+A probe ends after one minute at most; a stalled endpoint, a list that repeats
+its continue token, or a page over 16 MiB is unclear.
 
 Consumer children are not swept: they carry an owner reference to the instance,
 so kcp's garbage collector deletes them.
@@ -500,9 +509,10 @@ What each situation leads to (verified against kcp 0.32, 0.33 and 0.34 by
 | Instance deleted, APIBinding deleted, or consumer workspace deleted | finalizer path; the sweeper is not involved |
 | Finalizer stripped while krop was down | swept on proof after about stale-after + 2 intervals, in wave order |
 | Instance recreated under the same name | old record dropped, children kept (they are reapplied for the new instance) |
-| kcp or only the virtual workspace unreachable, broken credentials, a reconcile that keeps failing | kept, however long it lasts |
-| Blueprint deleted by the provider | kept for 168h (`unprovenAfter`), then swept; restoring the blueprint before that keeps everything |
-| Record written by a krop version before ADR 0016 (no instance fields) | rewritten on the next pass of a live instance; otherwise swept after 168h |
+| kcp or only the virtual workspace unreachable, broken credentials, a `403` on any endpoint, a reconcile that keeps failing | kept, however long it lasts |
+| APIExport kept, but its endpoint slice removed | kept, however long it lasts |
+| Blueprint deleted by the provider | kept until the record is 168h (`unprovenAfter`) old, counted from its last refresh, then swept; restoring the blueprint before that keeps everything |
+| Record written by a krop version before ADR 0016 (no instance fields) | rewritten on the next pass of a live instance; otherwise swept once it is 168h old, outage or not, because it cannot be probed |
 
 The Sweeper also waits one stale-after after it starts before it acts, so a
 restarted controller first lets every live instance rewrite its record.
@@ -556,11 +566,22 @@ it, so a consumer must bind before the instance manager can engage.
   the old one. Proper multi-version serving (existing instances stay on their
   bound version while new instances use the new one) is a documented future
   enhancement.
-- **Orphans of a deleted blueprint wait a week.** When a provider deletes a
+- **Orphans of a deleted blueprint wait up to a week.** When a provider deletes a
   blueprint, kcp cannot say whether its instances still exist, so their provider
-  and host children are kept for `--orphan-sweep-unproven-after` (168h) and only
-  then swept. Restoring the blueprint before that keeps everything; set the flag
-  to `0` to never sweep without proof.
+  and host children are kept until their record is
+  `--orphan-sweep-unproven-after` (168h) old, and only then swept. The time counts
+  from the record's last refresh, not from the deletion: if an instance's
+  reconcile had already failed for days, less time is left to restore the
+  blueprint. Restoring it in time keeps everything; set the flag to `0` to never
+  sweep without proof.
+- **No proof on sharded kcp.** A shard that does not serve a consumer's cluster
+  answers `403`, which looks the same as broken permissions on the serving shard,
+  so any `403` blocks proof. Where an export's endpoints span several shards,
+  orphans of a stripped finalizer are kept; delete their children by hand.
+- **Children of a replaced instance.** When an instance is recreated under the
+  same name, the sweeper drops the old record and keeps the children for the new
+  instance. Children of nodes the new instance no longer produces keep the old
+  UID and are not reclaimed.
 - **Deployment-specific provider-child RBAC.** The GVKs a blueprint writes into
   the provider workspace are known only to the operator, so the provider-workspace
   RBAC fixture ships an *example* rule that operators must replace with their exact

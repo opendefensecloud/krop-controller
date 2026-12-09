@@ -140,9 +140,12 @@ Per endpoint the answers combine to:
 - **superseded**: get returned 200 with another UID (an instance recreated under the
   same name).
 - **gone here**: get returned `404` with a `Status` whose `reason` is `NotFound` and
-  whose `details.name` matches the instance, **and** list returned 200 without the
-  recorded UID.
-- **not here**: get returned 403 (the endpoint does not serve that cluster).
+  whose `details.name` matches the instance, **and** list returned a well-formed
+  200 list (a `…List` kind with `items`) with neither the recorded UID nor another
+  object of that name (that is superseded).
+- **not here**: get returned 403. A shard that does not serve the cluster answers
+  it, but so does the serving shard with broken authorization; it vetoes proof
+  (amended after review).
 - **unclear**: anything else, including list failing while get says 404 (the S6
   restore window), connection errors, timeouts, 5xx, a 404 without a matching
   `Status`.
@@ -154,11 +157,14 @@ The pass verdict for the record:
   **record only**; the children are named by instance name and the new instance
   takes them over on its next apply, so none of them is deleted. (Children of a node
   the new blueprint no longer has leak; that is the inventory-gap follow-up.)
-- **gone** if at least one endpoint says gone here, none says alive or superseded,
-  and none is unclear.
-- **unserved** when the provider workspace answers but the export has no endpoint
-  slice (S4). The provider client must be uncached, or a cold cache would look the
-  same.
+- **gone** if every endpoint says gone here (amended after review: a 403 or an
+  unclear answer from any endpoint vetoes).
+- **unserved** when the provider workspace answers, the export has no endpoint
+  slice, and a Get of the APIExport returns NotFound (S4). An APIExport without a
+  slice is unproven. The provider client must be uncached, or a cold cache would
+  look the same. Every slice of the export (default and partitions) is probed.
+- A probe ends after one minute; a list that repeats its continue token, exceeds
+  1000 pages, or has a page over 16 MiB is unclear.
 - **unproven** otherwise, and also when the slice has no endpoints or the record
   lacks `instanceAPIVersion` or `instanceName`.
 
@@ -290,8 +296,10 @@ Unit (fake clients, fake prober, injected clock):
   200 same UID → alive; 200 other UID → superseded; 404 `NotFound` `Status` matching
   with list 200 without the UID → gone; 404 matching with list 404 (S6) → unproven;
   404 without `Status` or with another name → unproven; 403 only → unproven;
-  403 + gone → gone; gone + connection error → unproven; 500 → unproven; no
-  slice → unserved; no endpoints → unproven; record without `instanceAPIVersion` or `instanceName` →
+  403 + gone → unproven; gone + connection error → unproven; 500 → unproven; no
+  slice and no export → unserved; no slice but the export exists → unproven; no
+  endpoints → unproven; a 200 that is no list → unproven; the name with another UID
+  in the list → superseded; record without `instanceAPIVersion` or `instanceName` →
   unproven.
 - gone on one pass only → kept; gone on two consecutive passes → swept; gone, then
   the record refreshed → the count starts over.

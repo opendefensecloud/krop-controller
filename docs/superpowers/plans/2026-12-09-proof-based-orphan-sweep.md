@@ -154,9 +154,9 @@
   - get 404 `Status{Reason: NotFound, Details.Name: <name>}` + list 200 without UID → `gone`;
   - get 404 matching + list 404 → `unproven` (S6 window);
   - 404 plain text / 404 `Status` for another name → `unproven`;
-  - 403 only → `unproven`; endpoint A 403 + endpoint B gone → `gone`;
+  - 403 only → `unproven`; endpoint A 403 + endpoint B gone → `unproven` (amended after review);
   - endpoint A gone + endpoint B connection refused (closed `httptest` server) → `unproven`;
-  - 500 → `unproven`; no slice → `unproven` "no endpoint slice"; slice without endpoints → `unproven`;
+  - 500 → `unproven`; no slice and no APIExport → `unserved`; no slice but the APIExport exists → `unproven`; slice without endpoints → `unproven`;
   - `record without instance fields` (empty APIVersion or Name) → `unproven` without any request;
   - `cluster-scoped instance` → requested path has no `/namespaces/`;
   - `paginated list` → first page with `continue`, UID on page 2 → `alive` is not returned by list alone, but get 404 + UID on page 2 → `unproven` (list contradicts get).
@@ -207,7 +207,7 @@
 - [ ] **Step 2: Run** `go test ./internal/controller/ -run 'TestSweep' -count=1` → FAIL.
 - [ ] **Step 3: Implement.**
   - Pass: grace check against `graceFrom` (set in `Start`, reset on List failure); list records; parse (skip unparseable with a log line); records with `sweepStartedAt` go to `sweepRecord` (unless the reconciler wrote since: `lastReconciled.After(sweepStartedAt)` or fields missing → drop from memory, keep); fresh records clear `goneOnce`; stale ones get `decide`.
-  - `decide`: probe; `alive` → keep; `superseded` → dropRecord; `gone` → keep and remember on first sight, sweep(proof) on the second for the same `lastReconciled`; `unproven` → sweep(unproven) if `UnprovenAfter > 0 && age > UnprovenAfter`, else keep.
+  - `decide`: probe; `alive` → keep; `superseded` → dropRecord; `gone` → keep and remember on first sight, sweep(proof) on the second for the same `lastReconciled`; `unserved`, or a record without the instance fields → sweep(unproven) if `UnprovenAfter > 0 && age > UnprovenAfter`, else keep; any other `unproven` → keep at any age (amended after review).
   - Before acting: re-read the record by name; skip when gone or `lastReconciled` changed.
   - `sweepRecord`: list children via `childLister{clients: provider(+host), discovery: s.Discovery, skip: record identity}` over `rec.kinds`; none left → delete record; else `highestWave` + `deleteWave`; on the first wave write `sweepStartedAt`/`sweepBasis` (Update). Log `sweeping orphaned instance` at Info with `record`, `instanceUID`, `cluster`, `export`, `age`, `basis`, `reason`, `wave`.
   - Kept stale records: V(1) line with reason; one Info `kept stale liveness records` with `count` per pass when > 0.

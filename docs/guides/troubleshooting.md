@@ -152,9 +152,11 @@ removed by hand while krop was down. The **Sweeper** reclaims them via the
 per-instance **liveness record**: once the record is older than
 `--orphan-sweep-stale-after` (5m), it asks kcp about the instance and sweeps on
 proof that it is gone (two passes, then wave by wave). If the blueprint was
-deleted it waits for `--orphan-sweep-unproven-after` (168h). If kcp's virtual
-workspace does not answer (outage, 403, 5xx) it keeps everything until it does;
-delete such children by hand if you are sure the instance is gone.
+deleted it waits until the record is `--orphan-sweep-unproven-after` (168h) old.
+If kcp's virtual workspace does not answer (outage, 403, 5xx) it keeps everything
+until it does; delete such children by hand if you are sure the instance is gone.
+On sharded kcp, a shard that does not serve the cluster answers 403 too, so these
+orphans are always kept.
 
 ```sh
 # Inspect liveness records and their freshness:
@@ -165,8 +167,9 @@ kubectl --context ${PROVIDER_WORKSPACE} -n default get configmaps \
 
 Fix / checks:
 - Run with `--zap-log-level=debug`: each kept record logs `keeping stale liveness
-  record` with its `verdict` and `reason` (e.g. `no endpoint slice for export …`,
-  `endpoint …: 403`, a connection error).
+  record` with its `verdict` and `reason` (e.g. `the APIExport … and its endpoint
+  slice are gone`, `the APIExport … exists but has no endpoint slice`,
+  `endpoint …: 403 …`, a connection error).
 - `kept stale liveness records` at the default level counts them once per pass.
 - Wait out `--orphan-sweep-stale-after` (5m) plus the startup grace period.
 - **Verify the controller isn't crashlooping** — every restart resets the startup

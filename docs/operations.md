@@ -63,7 +63,7 @@ The binary (`cmd/controller/main.go`) accepts:
 | `--orphan-sweep-enabled` | `true` | run the orphan sweeper; liveness records are written either way |
 | `--orphan-sweep-stale-after` | `5m` | how long a liveness record may go unrefreshed before the sweeper asks kcp about its instance; also the startup grace period. At least `1m` (twice the 30s requeue) |
 | `--orphan-sweep-interval` | `1m` | how often stale records are evaluated (a started sweep advances every 5s) |
-| `--orphan-sweep-unproven-after` | `168h` | sweep the instances of a deleted blueprint (kcp no longer serves them, so nothing proves them gone) once their record is this old; an outage never deletes. `0` never sweeps without proof. `0` or at least `--orphan-sweep-stale-after` |
+| `--orphan-sweep-unproven-after` | `168h` | sweep the instances of a deleted blueprint (kcp no longer serves them, so nothing proves them gone) once their record is this old, counted from its last refresh; an outage never deletes. `0` never sweeps without proof. `0` or at least `--orphan-sweep-stale-after` |
 
 The kubeconfig is **not** a flag: the binary calls `ctrl.GetConfigOrDie()`, which
 honors `KUBECONFIG` (set by the chart to `/etc/kcp/<key>` when a kubeconfig Secret
@@ -260,21 +260,24 @@ in [architecture.md](architecture.md#43-garbage-collection)):
 - Every `--orphan-sweep-interval` the Sweeper asks kcp about each instance whose
   record is older than `--orphan-sweep-stale-after`. It reads the instance through
   every endpoint of the export's `APIExportEndpointSlice`, uncached. It sweeps only
-  when kcp answers `404 NotFound` for that instance while the list of its resource
-  succeeds without it, no endpoint answers unclearly, and this holds on two passes
-  in a row. A `403`, `5xx`, timeout, connection error or missing endpoint slice is
-  never proof.
+  when every endpoint answers `404 NotFound` for that instance while a well-formed
+  list of its resource has neither the instance nor its name, and this holds on
+  two passes in a row. A `403` from any endpoint, a `5xx`, a timeout, a connection
+  error or a missing endpoint slice is never proof. A probe ends after a minute.
 - A sweep deletes the provider and host children in reverse delete waves, like the
   finalizer, then the record. Once its first wave is deleted, the record carries
   `sweepStartedAt` and `sweepBasis` (`proof` or `unproven`), and the sweep finishes
   even across restarts. If the reconciler writes the record meanwhile, the sweep
   stops.
 - Without proof, only the instances of a **deleted blueprint** are swept (the
-  provider workspace answers, but the export has no endpoint slice; the log reason
-  is `no endpoint slice for export …`), once their record is older than
-  `--orphan-sweep-unproven-after` (`168h`). kcp no longer serves them, so nothing
-  can be proven. The provider has a week to restore the blueprint; raise the value
-  or set `0` to keep them until an operator decides.
+  provider workspace answers, but neither the APIExport nor an endpoint slice
+  exists; the log reason is `the APIExport … and its endpoint slice are gone`),
+  once their record is older than `--orphan-sweep-unproven-after` (`168h`). kcp no
+  longer serves them, so nothing can be proven. The time counts from the record's
+  last refresh, so the provider has at most a week to restore the blueprint, less
+  if the instance had already been failing; raise the value or set `0` to keep
+  them until an operator decides. An APIExport without an endpoint slice is never
+  swept.
 - The Sweeper acts on nothing during `--orphan-sweep-stale-after` after it starts
   and after a failed record List, so every live instance can rewrite its record
   first.
@@ -287,7 +290,8 @@ because they cannot be listed.
 
 **After upgrading** from a version without ADR 0016, records lack the instance
 fields until each live instance's next pass (within about 30s). A record that is
-never rewritten cannot be probed and is swept by the 168h fallback.
+never rewritten cannot be probed and is swept by the 168h fallback, even during
+an outage.
 
 ---
 
@@ -310,8 +314,9 @@ never rewritten cannot be probed and is swept by the 168h fallback.
   it deletes the `APIExport` + `APIResourceSchema` and stops the instance manager.
   **Bound consumers lose the type** — treat blueprint deletion as an API
   withdrawal and coordinate with consumers first. The instances' provider and host
-  children stay for `--orphan-sweep-unproven-after` (168h) and are then swept;
-  re-applying the blueprint within that time keeps them and resumes serving.
+  children stay until their liveness record is `--orphan-sweep-unproven-after`
+  (168h) old, counted from its last refresh, and are then swept; re-applying the
+  blueprint within that time keeps them and resumes serving.
 
 ---
 

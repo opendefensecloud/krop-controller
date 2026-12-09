@@ -51,19 +51,25 @@ through its finalizer, and leaks them if the finalizer is stripped.
 
 1. **The sweeper deletes only with proof that the instance is gone.** For a record
    older than `StaleAfter` (default 5 minutes), it reads the instance through the
-   export's virtual workspace, uncached, at every endpoint of the export's
-   `APIExportEndpointSlice`. Proof is a `404` whose `Status` reason is `NotFound`
-   for that instance, while the same endpoint lists the resource successfully without
-   the instance, no endpoint returns the instance, every endpoint answers definitely,
-   and all of this holds on two consecutive passes. Connection errors, timeouts,
-   `5xx`, `403`, a deleted export and a missing endpoint slice are never proof.
-   An instance recreated under the same name (another UID) only removes the old
-   record; its children are taken over by name and never deleted.
+   export's virtual workspace, uncached, at every endpoint of every
+   `APIExportEndpointSlice` of the export. Proof is a `404` whose `Status` reason is
+   `NotFound` for that instance at every endpoint, while each endpoint returns a
+   well-formed list of the resource without the instance and without another object
+   of its name, and all of this holds on two consecutive passes. Connection errors,
+   timeouts, `5xx`, a `403` from any endpoint, a deleted export and a missing
+   endpoint slice are never proof. (Amended after review: at first a `403` counted
+   as "this shard does not serve the cluster" and did not block another endpoint's
+   proof; but the serving shard answers `403` too when krop's authorization breaks.)
+   An instance recreated under the same name (another UID), also if it shows up in
+   the list, only removes the old record; its children are taken over by name and
+   never deleted. A probe ends after one minute.
 2. **Records kcp no longer serves are swept only after `UnprovenAfter`, default
    168h (7 days).** This is the one remaining time-based deletion. It applies only
-   when the provider workspace answers but the export has no endpoint slice (the
-   blueprint was deleted), and to records that cannot be probed because they lack
-   the instance fields. It gives a provider a week to restore a deleted blueprint
+   when the provider workspace answers and neither the APIExport nor an endpoint
+   slice exists (the blueprint was deleted), and to records that cannot be probed
+   because they lack the instance fields. An APIExport without an endpoint slice is
+   unproven: kcp can run an export without its default slice. The age is the
+   record's, counted from its last refresh. It gives a provider a week to restore a deleted blueprint
    before its consumers' provider and host resources go. Any other unproven answer
    (connection errors, timeouts, `5xx`, `403`, an empty slice) never deletes,
    however long it lasts. `0` disables the fallback. (Narrowed after the final
@@ -91,8 +97,13 @@ through its finalizer, and leaks them if the finalizer is stripped.
   not even evaluate the records, because they live in the provider workspace and
   cannot be listed.
 - After a provider deletes a blueprint, its consumers' provider and host children are
-  deleted 7 days later unless the blueprint comes back first, or the operator raises
-  or disables `UnprovenAfter`.
+  deleted once their records are 7 days old unless the blueprint comes back first,
+  or the operator raises or disables `UnprovenAfter`. A record that was not
+  refreshed for a while before the deletion leaves less than 7 days.
+- On sharded kcp, where shards that do not serve a cluster answer `403`, a stripped
+  finalizer's orphans are never proven and stay until an operator deletes them.
+- A record without the instance fields, from a krop version before this decision,
+  is swept after 7 days even during an outage, because it cannot be probed.
 - An orphan whose virtual workspace stays broken is kept until the workspace answers
   again; an operator can delete its children by hand.
 - A stripped finalizer is still reclaimed after `StaleAfter`, now on proof and in
