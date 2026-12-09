@@ -34,3 +34,10 @@ jobs:
       - name: Template Helm chart
         run: |
           helm template test charts/krop-controller
+
+      - name: Check orphan sweep flags render
+        run: |
+          set -euo pipefail
+          helm template test charts/krop-controller | grep -q -- '--orphan-sweep-unproven-after=168h'
+          helm template test charts/krop-controller --set controller.orphanSweep.enabled=false \
+            | grep -q -- '--orphan-sweep-enabled=false'
