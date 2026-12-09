@@ -228,7 +228,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, consumerClient client.Client
 		if r.HostClient != nil {
 			applied[kropengine.TargetHost] = appliedHost
 		}
-		if err := r.pruneChildren(ctx, consumerClient, string(inst.GetUID()), applied); err != nil {
+		if err := r.pruneChildren(ctx, consumerClient, clusterName, string(inst.GetUID()), applied); err != nil {
 			return res, err
 		}
 	}
@@ -380,8 +380,9 @@ func passEndFields(res kropengine.Result) []any {
 // reclaims forEach-shrunk items, includeWhen-excluded children, and (after a
 // graph change) children of dropped blueprint nodes. It must run ONLY after a
 // complete apply pass (see the res.Complete guard at the call site), else a
-// pending pass's partial applied set would delete still-desired children.
-func (r *Reconciler) pruneChildren(ctx context.Context, consumerClient client.Client, instanceUID string, applied map[kropengine.Target][]kropengine.ChildID) error {
+// pending pass's partial applied set would delete still-desired children. The
+// instance's liveness record is never pruned.
+func (r *Reconciler) pruneChildren(ctx context.Context, consumerClient client.Client, clusterName, instanceUID string, applied map[kropengine.Target][]kropengine.ChildID) error {
 	sel := client.MatchingLabels{kropengine.LabelInstanceUID: instanceUID}
 	clients := map[kropengine.Target]client.Client{
 		kropengine.TargetConsumer: consumerClient,
@@ -406,7 +407,9 @@ func (r *Reconciler) pruneChildren(ctx context.Context, consumerClient client.Cl
 				for i := range list.Items {
 					item := &list.Items[i]
 					id := kropengine.ChildID{GVK: gvk, Namespace: item.GetNamespace(), Name: item.GetName()}
-					if keep[id] {
+					// The liveness record carries the instance-uid label too; a
+					// provider ConfigMap child kind lists it.
+					if keep[id] || r.isLivenessRecord(target, gvk, item, clusterName, instanceUID) {
 						continue
 					}
 					err := cl.Delete(ctx, item)

@@ -161,3 +161,30 @@ func TestReconcile_EngineErrorStillRefreshesLiveness(t *testing.T) {
 		t.Fatalf("record data = %v, want a fresh record for the failing instance", data)
 	}
 }
+
+// Prune lists a provider ConfigMap child kind by the instance-uid label, which
+// the liveness record carries too: the record must survive, or the sweeper
+// loses track of the instance (found by the orphan sweep envtest).
+func TestPruneChildren_KeepsLivenessRecord(t *testing.T) {
+	provider := fake.NewClientBuilder().WithObjects(mkChild(cmGVK, "stale-child", "config", 1)).Build()
+	r := &Reconciler{
+		Graph:          graphOf(map[string]schema.GroupVersionKind{"config": cmGVK}),
+		ProviderClient: provider,
+		Routing:        map[string]kropengine.Target{"config": kropengine.TargetProvider},
+		BlueprintName:  "bp",
+	}
+	if err := r.writeLivenessRecord(context.Background(), "cluster1", mkInstance("demo", false)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.pruneChildren(context.Background(), fake.NewClientBuilder().Build(), "cluster1", "uid-1", nil); err != nil {
+		t.Fatalf("pruneChildren: %v", err)
+	}
+
+	if exists(t, provider, cmGVK, "stale-child") {
+		t.Error("the stale child was not pruned")
+	}
+	if !exists(t, provider, cmGVK, kropengine.LivenessRecordName("cluster1", "uid-1")) {
+		t.Error("prune deleted the liveness record")
+	}
+}
