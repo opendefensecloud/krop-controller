@@ -9,12 +9,10 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	krograph "github.com/kubernetes-sigs/kro/pkg/graph"
 	kroruntime "github.com/kubernetes-sigs/kro/pkg/runtime"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -188,6 +186,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, consumerClient client.Client
 		// tried and why it failed rather than the previous pass's status (#49).
 		r.writeStatus(ctx, consumerClient, inst, rt, res, err)
 
+		// The instance exists and is not deleting, so it is alive even though
+		// the pass failed: refresh its liveness record, or the sweeper would
+		// count a reconcile that keeps failing as an orphan (ADR 0016). A failed
+		// write is only logged; the pass's own error is what matters here.
+		if lerr := r.writeLivenessRecord(ctx, clusterName, inst); lerr != nil {
+			l.Error(lerr, "refreshing liveness record after a failed pass")
+		}
+
 		// The returned error is logged at the default level without the instance
 		// UID; name it so the ref in the consumer's status finds this error.
 		return res, fmt.Errorf("instance %s: %w", inst.GetUID(), err)
@@ -206,7 +212,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, consumerClient client.Client
 	// The providerChildGVKs come from the graph, so they are known regardless of
 	// completeness. Only prune (below) stays gated on Complete. The record is a
 	// single Get+Create/Update upsert (see writeLivenessRecord).
-	if err := r.writeLivenessRecord(ctx, clusterName, string(inst.GetUID())); err != nil {
+	if err := r.writeLivenessRecord(ctx, clusterName, inst); err != nil {
 		return res, err
 	}
 
@@ -475,89 +481,6 @@ func (r *Reconciler) childGVKs(target kropengine.Target) []schema.GroupVersionKi
 	}
 
 	return out
-}
-
-// writeLivenessRecord upserts the per-instance liveness ConfigMap in the
-// provider workspace. Its labels let the sweeper find it (and the child GVKs to
-// delete) without observing the consumer instance; its lastReconciled timestamp
-// bounds staleness. See the Sweeper doc comment for the full mechanism.
-func (r *Reconciler) writeLivenessRecord(ctx context.Context, clusterName, instanceUID string) error {
-	labels := map[string]string{
-		kropengine.LabelInstanceUID:     instanceUID,
-		kropengine.LabelConsumerCluster: clusterName,
-		kropengine.LabelBlueprint:       r.BlueprintName,
-		kropengine.LabelLiveness:        "true",
-	}
-	data := map[string]string{
-		"lastReconciled":    time.Now().UTC().Format(time.RFC3339),
-		"providerChildGVKs": r.childGVKString(kropengine.TargetProvider),
-		// Host children live in a separate cluster; record their GVKs so the
-		// sweeper can reclaim them via the host client. Empty ("") when the host
-		// target is disabled/unused — harmless (no tokens to sweep).
-		"hostChildGVKs": r.childGVKString(kropengine.TargetHost),
-	}
-
-	key := client.ObjectKey{Namespace: r.recordNamespace(), Name: kropengine.LivenessRecordName(clusterName, instanceUID)}
-	existing := &unstructured.Unstructured{}
-	existing.SetGroupVersionKind(configMapGVK)
-	err := r.ProviderClient.Get(ctx, key, existing)
-	if apierrors.IsNotFound(err) {
-		cm := &unstructured.Unstructured{}
-		cm.SetGroupVersionKind(configMapGVK)
-		cm.SetNamespace(key.Namespace)
-		cm.SetName(key.Name)
-		cm.SetLabels(labels)
-		if serr := unstructured.SetNestedStringMap(cm.Object, data, "data"); serr != nil {
-			return fmt.Errorf("building liveness record: %w", serr)
-		}
-		if cerr := r.ProviderClient.Create(ctx, cm); cerr != nil {
-			return fmt.Errorf("creating liveness record %s: %w", key.Name, cerr)
-		}
-
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("getting liveness record %s: %w", key.Name, err)
-	}
-
-	existing.SetLabels(labels)
-	if serr := unstructured.SetNestedStringMap(existing.Object, data, "data"); serr != nil {
-		return fmt.Errorf("updating liveness record: %w", serr)
-	}
-	if uerr := r.ProviderClient.Update(ctx, existing); uerr != nil {
-		return fmt.Errorf("updating liveness record %s: %w", key.Name, uerr)
-	}
-
-	return nil
-}
-
-// deleteLivenessRecord removes the per-instance liveness ConfigMap. A missing
-// record is not an error (the reconciler may never have written one).
-func (r *Reconciler) deleteLivenessRecord(ctx context.Context, clusterName, instanceUID string) error {
-	cm := &unstructured.Unstructured{}
-	cm.SetGroupVersionKind(configMapGVK)
-	cm.SetNamespace(r.recordNamespace())
-	cm.SetName(kropengine.LivenessRecordName(clusterName, instanceUID))
-	if err := r.ProviderClient.Delete(ctx, cm); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("deleting liveness record %s: %w", cm.GetName(), err)
-	}
-
-	return nil
-}
-
-// childGVKString serializes a target's child GVKs as a comma-joined list of
-// "group/version/Kind" tokens, so the sweeper knows what to delete for an
-// orphaned instance without re-deriving the graph. The core group serializes
-// with an empty first segment (e.g. "/v1/ConfigMap"). A target with no children
-// (e.g. host when disabled) yields "".
-func (r *Reconciler) childGVKString(target kropengine.Target) string {
-	gvks := r.childGVKs(target)
-	tokens := make([]string, 0, len(gvks))
-	for _, gvk := range gvks {
-		tokens = append(tokens, gvk.Group+"/"+gvk.Version+"/"+gvk.Kind)
-	}
-
-	return strings.Join(tokens, ",")
 }
 
 // removeString returns s without any occurrence of v.

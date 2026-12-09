@@ -216,7 +216,7 @@ func TestLivenessRecord_WriteThenDelete(t *testing.T) {
 	}
 
 	// Write creates the record with the expected labels + data.
-	if err := r.writeLivenessRecord(context.Background(), "cluster1", "uid-1"); err != nil {
+	if err := r.writeLivenessRecord(context.Background(), "cluster1", mkInstance("demo", false)); err != nil {
 		t.Fatalf("writeLivenessRecord: %v", err)
 	}
 	name := kropengine.LivenessRecordName("cluster1", "uid-1")
@@ -236,7 +236,7 @@ func TestLivenessRecord_WriteThenDelete(t *testing.T) {
 	}
 
 	// A second write updates (upserts), not errors.
-	if err := r.writeLivenessRecord(context.Background(), "cluster1", "uid-1"); err != nil {
+	if err := r.writeLivenessRecord(context.Background(), "cluster1", mkInstance("demo", false)); err != nil {
 		t.Fatalf("second writeLivenessRecord: %v", err)
 	}
 

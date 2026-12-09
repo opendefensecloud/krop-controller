@@ -292,7 +292,7 @@ func TestDeletion_TerminatingChildHoldsWave(t *testing.T) {
 
 func TestDeletion_RemovesFinalizerWhenEmpty(t *testing.T) {
 	f := newDeletionFixture(t, nil, nil, interceptor.Funcs{}, interceptor.Funcs{})
-	if err := f.r.writeLivenessRecord(context.Background(), "cluster1", "uid-1"); err != nil {
+	if err := f.r.writeLivenessRecord(context.Background(), "cluster1", mkInstance("demo", false)); err != nil {
 		t.Fatalf("seed liveness record: %v", err)
 	}
 
@@ -470,7 +470,7 @@ func TestListOwnedChildren_SkipsLivenessRecord(t *testing.T) {
 		ProviderClient: fake.NewClientBuilder().Build(),
 		Routing:        map[string]kropengine.Target{"record": kropengine.TargetProvider},
 	}
-	if err := r.writeLivenessRecord(context.Background(), "cluster1", "uid-1"); err != nil {
+	if err := r.writeLivenessRecord(context.Background(), "cluster1", mkInstance("demo", false)); err != nil {
 		t.Fatalf("seed liveness record: %v", err)
 	}
 
@@ -657,7 +657,7 @@ func TestListOwnedChildren_ChildWithLivenessLabelListed(t *testing.T) {
 		ProviderClient: fake.NewClientBuilder().WithObjects(child).Build(),
 		Routing:        map[string]kropengine.Target{"record": kropengine.TargetProvider},
 	}
-	if err := r.writeLivenessRecord(context.Background(), "cluster1", "uid-1"); err != nil {
+	if err := r.writeLivenessRecord(context.Background(), "cluster1", mkInstance("demo", false)); err != nil {
 		t.Fatalf("seed liveness record: %v", err)
 	}
 

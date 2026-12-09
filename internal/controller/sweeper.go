@@ -262,14 +262,3 @@ func (s *Sweeper) sweepChildrenVia(ctx context.Context, cl client.Client, target
 
 	return nil
 }
-
-// parseGVKToken parses a "group/version/Kind" token (core group has an empty
-// first segment, e.g. "/v1/ConfigMap") back into a GVK.
-func parseGVKToken(token string) (schema.GroupVersionKind, error) {
-	parts := strings.SplitN(token, "/", 3)
-	if len(parts) != 3 || parts[1] == "" || parts[2] == "" {
-		return schema.GroupVersionKind{}, fmt.Errorf("malformed GVK token %q", token)
-	}
-
-	return schema.GroupVersionKind{Group: parts[0], Version: parts[1], Kind: parts[2]}, nil
-}

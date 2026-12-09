@@ -112,7 +112,7 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, consumerClient clien
 	children, failure := r.listOwnedChildren(ctx, r.targetClients(consumerClient), clusterName, instanceUID)
 	if failure != nil {
 		r.writeDeletionStatus(ctx, consumerClient, inst, reasonDeletionFailed, r.listFailureMessage(failure, instanceUID))
-		r.deletionFailed(ctx, clusterName, instanceUID, failure.err)
+		r.deletionFailed(ctx, clusterName, inst, failure.err)
 
 		return kropengine.Result{RequeueAfter: deletionRequeue}, nil
 	}
@@ -129,11 +129,11 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, consumerClient clien
 		return kropengine.Result{}, consumerClient.Update(ctx, inst)
 	}
 
-	r.refreshLiveness(ctx, clusterName, instanceUID)
+	r.refreshLiveness(ctx, clusterName, inst)
 	last := r.now()
 	beat := func() {
 		if r.now().Sub(last) >= livenessBeat {
-			r.refreshLiveness(ctx, clusterName, instanceUID)
+			r.refreshLiveness(ctx, clusterName, inst)
 			last = r.now()
 		}
 	}
@@ -143,7 +143,7 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, consumerClient clien
 
 	if deleteErr != nil {
 		r.writeDeletionStatus(ctx, consumerClient, inst, reasonDeletionFailed, deleteErr.message)
-		r.deletionFailed(ctx, clusterName, instanceUID, deleteErr.err)
+		r.deletionFailed(ctx, clusterName, inst, deleteErr.err)
 
 		return kropengine.Result{RequeueAfter: deletionRequeue}, nil
 	}
@@ -155,9 +155,9 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, consumerClient clien
 // deletionFailed logs a failed deletion pass at the default level, with the raw
 // error the consumer's status only refers to, and keeps the liveness record
 // fresh: the deletion is still live.
-func (r *Reconciler) deletionFailed(ctx context.Context, clusterName, instanceUID string, err error) {
+func (r *Reconciler) deletionFailed(ctx context.Context, clusterName string, inst *unstructured.Unstructured, err error) {
 	log.FromContext(ctx).Error(err, "deletion pass failed")
-	r.refreshLiveness(ctx, clusterName, instanceUID)
+	r.refreshLiveness(ctx, clusterName, inst)
 }
 
 // now is the reconciler's clock; tests set clock.
@@ -171,8 +171,8 @@ func (r *Reconciler) now() time.Time {
 
 // refreshLiveness writes the liveness record on a deletion pass. A failed write
 // is logged and the pass goes on: the next pass, 5s later, writes again.
-func (r *Reconciler) refreshLiveness(ctx context.Context, clusterName, instanceUID string) {
-	if err := r.writeLivenessRecord(ctx, clusterName, instanceUID); err != nil {
+func (r *Reconciler) refreshLiveness(ctx context.Context, clusterName string, inst *unstructured.Unstructured) {
+	if err := r.writeLivenessRecord(ctx, clusterName, inst); err != nil {
 		log.FromContext(ctx).Error(err, "refreshing liveness record during deletion")
 	}
 }
