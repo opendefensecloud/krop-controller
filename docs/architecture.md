@@ -427,12 +427,12 @@ sequenceDiagram
     Sw->>Sw: restart the grace period (act on nothing for stale-after)
   end
   loop each record older than stale-after
-    Sw->>PW: find the export's APIExportEndpointSlices (default and partitions)
+    Sw->>PW: get the APIExport, list its APIExportEndpointSlices
+    Note over Sw,PW: only slices of this workspace's export count<br/>(default and partitions; a same-named export elsewhere does not)
     alt no slice
-      Sw->>PW: get the APIExport
-      alt NotFound (the blueprint was deleted)
+      alt APIExport NotFound (the blueprint was deleted)
         Sw->>Sw: unserved
-      else exists, or the get fails
+      else it exists, or a read fails
         Sw->>Sw: unproven
       end
     else slices without endpoints

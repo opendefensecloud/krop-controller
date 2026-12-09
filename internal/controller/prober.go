@@ -21,8 +21,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kcp-dev/logicalcluster/v3"
 	apisv1alpha1 "github.com/kcp-dev/sdk/apis/apis/v1alpha1"
 	apisv1alpha2 "github.com/kcp-dev/sdk/apis/apis/v1alpha2"
+	kcpcore "github.com/kcp-dev/sdk/apis/core"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -166,12 +168,21 @@ func (p *VirtualWorkspaceProber) Probe(ctx context.Context, t ProbeTarget) Probe
 
 // endpoints returns the URLs of every endpoint slice of the export (the
 // default slice and any partition slices), or the verdict when there are none.
-// Without a slice it asks for the APIExport itself: only a deleted export is
-// unserved (the blueprint was deleted). kcp can run an export without its
-// default slice, and its instances may exist then, so that is unproven.
+// A slice counts only if it references this workspace's export: a slice can
+// point at a same-named export in another workspace, whose endpoints say
+// nothing about this one. Only a deleted export without a slice is unserved
+// (the blueprint was deleted); kcp can run an export without its default slice,
+// and its instances may exist then, so that is unproven. While the export is
+// gone, any slice of its name counts, so nothing is unserved by mistake.
 // ProviderClient must be uncached, or a cold cache would look like a deleted
 // export.
 func (p *VirtualWorkspaceProber) endpoints(ctx context.Context, export string) ([]string, *ProbeResult) {
+	exp := &apisv1alpha2.APIExport{}
+	if err := p.ProviderClient.Get(ctx, client.ObjectKey{Name: export}, exp); apierrors.IsNotFound(err) {
+		exp = nil
+	} else if err != nil {
+		return nil, &ProbeResult{VerdictUnproven, "getting the APIExport " + export + ": " + err.Error()}
+	}
 	var slices apisv1alpha1.APIExportEndpointSliceList
 	if err := p.ProviderClient.List(ctx, &slices); err != nil {
 		return nil, &ProbeResult{VerdictUnproven, "listing endpoint slices: " + err.Error()}
@@ -180,7 +191,8 @@ func (p *VirtualWorkspaceProber) endpoints(ctx context.Context, export string) (
 	var urls []string
 	seen := map[string]bool{}
 	for i := range slices.Items {
-		if slices.Items[i].Spec.APIExport.Name != export {
+		ref := slices.Items[i].Spec.APIExport
+		if ref.Name != export || (exp != nil && !referencesLocally(ref.Path, exp)) {
 			continue
 		}
 		found = true
@@ -196,16 +208,17 @@ func (p *VirtualWorkspaceProber) endpoints(ctx context.Context, export string) (
 		return urls, nil
 	case found:
 		return nil, &ProbeResult{VerdictUnproven, "the endpoint slices of export " + export + " have no endpoints"}
-	}
-	err := p.ProviderClient.Get(ctx, client.ObjectKey{Name: export}, &apisv1alpha2.APIExport{})
-	switch {
-	case apierrors.IsNotFound(err):
+	case exp == nil:
 		return nil, &ProbeResult{VerdictUnserved, "the APIExport " + export + " and its endpoint slice are gone (blueprint deleted?)"}
-	case err != nil:
-		return nil, &ProbeResult{VerdictUnproven, "no endpoint slice for export " + export + ", and getting the APIExport failed: " + err.Error()}
 	}
 
 	return nil, &ProbeResult{VerdictUnproven, "the APIExport " + export + " exists but has no endpoint slice"}
+}
+
+// referencesLocally reports whether a slice's export path points at exp's own
+// workspace: empty (the slice's workspace), its path, or its cluster name.
+func referencesLocally(path string, exp *apisv1alpha2.APIExport) bool {
+	return path == "" || path == exp.GetAnnotations()[kcpcore.LogicalClusterPathAnnotationKey] || path == logicalcluster.From(exp).String()
 }
 
 func (p *VirtualWorkspaceProber) httpClient() (*http.Client, error) {

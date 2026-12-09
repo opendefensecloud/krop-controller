@@ -380,3 +380,65 @@ func TestVirtualWorkspaceProber_Bounded(t *testing.T) {
 		}
 	})
 }
+
+// A slice can reference a same-named export in another workspace
+// (spec.export.path). Its endpoints say nothing about this export's instances:
+// they are not probed, so they cannot veto a proof or stand in for a missing
+// local slice. kcp writes the export's kcp.io/path into its default slice.
+func TestVirtualWorkspaceProber_OnlyThisWorkspacesExport(t *testing.T) {
+	const here = "root:providers:gcp"
+	sliceFor := func(name, path string, urls ...string) *apisv1alpha1.APIExportEndpointSlice {
+		s := &apisv1alpha1.APIExportEndpointSlice{
+			Name: name,
+			Spec: apisv1alpha1.APIExportEndpointSliceSpec{APIExport: apisv1alpha1.ExportBindingReference{Name: probeTarget.Export, Path: path}},
+		}
+		for _, u := range urls {
+			s.Status.APIExportEndpoints = append(s.Status.APIExportEndpoints, apisv1alpha1.APIExportEndpoint{URL: u})
+		}
+
+		return s
+	}
+	prober := func(t *testing.T, slices ...*apisv1alpha1.APIExportEndpointSlice) *VirtualWorkspaceProber {
+		t.Helper()
+		export := &apisv1alpha2.APIExport{}
+		export.SetName(probeTarget.Export)
+		export.SetAnnotations(map[string]string{"kcp.io/path": here, "kcp.io/cluster": "1yjnquo3k28269n7"})
+		b := fake.NewClientBuilder().WithScheme(probeScheme(t)).WithObjects(export)
+		for _, s := range slices {
+			b = b.WithObjects(s).WithStatusSubresource(s)
+		}
+		cl := b.Build()
+		for _, s := range slices {
+			if err := cl.Status().Update(context.Background(), s); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		return &VirtualWorkspaceProber{ProviderClient: cl, Config: &rest.Config{}}
+	}
+	gone := func() string {
+		return serve(t, &fakeVW{getStatus: 404, getBody: bodyNotFound, listPages: []string{bodyListEmpty}})
+	}
+
+	t.Run("a foreign export's 403 does not veto", func(t *testing.T) {
+		foreign := &fakeVW{getStatus: 403}
+		p := prober(t, sliceFor(probeTarget.Export, here, gone()), sliceFor("foreign", "root:other", serve(t, foreign)))
+		if got := p.Probe(context.Background(), probeTarget); got.Verdict != VerdictGone || len(foreign.requests()) != 0 {
+			t.Fatalf("Probe = %+v with %d requests to the foreign export, want gone without any", got, len(foreign.requests()))
+		}
+	})
+	for _, path := range []string{"", here, "1yjnquo3k28269n7"} {
+		t.Run("local reference "+path, func(t *testing.T) {
+			if got := prober(t, sliceFor(probeTarget.Export, path, gone())).Probe(context.Background(), probeTarget); got.Verdict != VerdictGone {
+				t.Fatalf("Probe = %+v, want gone through the local slice", got)
+			}
+		})
+	}
+	t.Run("only a foreign slice", func(t *testing.T) {
+		alive := &fakeVW{getStatus: 200, getBody: bodyAlive}
+		p := prober(t, sliceFor("foreign", "root:other", serve(t, alive)))
+		if got := p.Probe(context.Background(), probeTarget); got.Verdict != VerdictUnproven || len(alive.requests()) != 0 {
+			t.Fatalf("Probe = %+v with %d foreign requests, want unproven (the export has no slice)", got, len(alive.requests()))
+		}
+	})
+}

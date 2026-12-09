@@ -52,7 +52,8 @@ through its finalizer, and leaks them if the finalizer is stripped.
 1. **The sweeper deletes only with proof that the instance is gone.** For a record
    older than `StaleAfter` (default 5 minutes), it reads the instance through the
    export's virtual workspace, uncached, at every endpoint of every
-   `APIExportEndpointSlice` of the export. Proof is a `404` whose `Status` reason is
+   `APIExportEndpointSlice` of the export in the provider workspace (a slice that
+   references a same-named export in another workspace does not count). Proof is a `404` whose `Status` reason is
    `NotFound` for that instance at every endpoint, while each endpoint returns a
    well-formed list of the resource without the instance and without another object
    of its name, and all of this holds on two consecutive passes. Connection errors,
