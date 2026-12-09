@@ -13,8 +13,8 @@ const (
 	LabelBlueprint       = "krop.opendefense.cloud/blueprint"
 
 	// LabelLiveness marks a provider-workspace liveness record (a ConfigMap the
-	// reconciler refreshes on every complete pass) so the orphan sweeper can list
-	// only those records. See idea.md §11 (orphan risk on mid-life unbind).
+	// reconciler refreshes on every pass) so the orphan sweeper can list only
+	// those records (ADR 0016).
 	LabelLiveness = "krop.opendefense.cloud/liveness"
 
 	// Finalizer on the instance drives cross-workspace child cleanup on delete.

@@ -140,17 +140,21 @@ Fix / checks:
 
 ---
 
-## Provider child orphaned after a consumer unbind
+## Provider children left after an instance is gone
 
-**Symptom.** A consumer deleted its `APIBinding` mid-life; its provider-target
-children linger in the provider workspace.
+**Symptom.** An instance no longer exists, but its provider-target or host-target
+children linger.
 
-**Cause & recovery.** Owner references can't cross workspaces, and once the
-consumer unbinds, the virtual workspace disengages that cluster — the instance
-reconciler stops running for it, so the delete finalizer never fires. The
-**Sweeper** reclaims these via the per-instance **liveness record**: a ConfigMap
-that goes stale when reconciles stop, after which the Sweeper deletes the recorded
-provider children (default: reclaimed after `StaleAfter` = 5m).
+**Cause & recovery.** Owner references can't cross workspaces, so these children
+are deleted by the instance's finalizer. kcp waits for that finalizer on delete,
+unbind and workspace deletion; children stay behind only if the finalizer was
+removed by hand while krop was down. The **Sweeper** reclaims them via the
+per-instance **liveness record**: once the record is older than
+`--orphan-sweep-stale-after` (5m), it asks kcp about the instance and sweeps on
+proof that it is gone (two passes, then wave by wave). If the blueprint was
+deleted it waits for `--orphan-sweep-unproven-after` (168h). If kcp's virtual
+workspace does not answer (outage, 403, 5xx) it keeps everything until it does;
+delete such children by hand if you are sure the instance is gone.
 
 ```sh
 # Inspect liveness records and their freshness:
@@ -160,7 +164,11 @@ kubectl --context ${PROVIDER_WORKSPACE} -n default get configmaps \
 ```
 
 Fix / checks:
-- Wait out `StaleAfter` (5m) plus the startup grace period.
+- Run with `--zap-log-level=debug`: each kept record logs `keeping stale liveness
+  record` with its `verdict` and `reason` (e.g. `no endpoint slice for export …`,
+  `endpoint …: 403`, a connection error).
+- `kept stale liveness records` at the default level counts them once per pass.
+- Wait out `--orphan-sweep-stale-after` (5m) plus the startup grace period.
 - **Verify the controller isn't crashlooping** — every restart resets the startup
   grace, deferring the first sweep. `kubectl -n <ns> get pods -l app.kubernetes.io/name=krop-controller`.
 - Details + tuning invariant:

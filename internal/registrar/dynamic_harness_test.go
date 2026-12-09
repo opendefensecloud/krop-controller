@@ -184,7 +184,8 @@ func (h *dynamicHarness) bindConsumer(ctx context.Context) (logicalcluster.Path,
 }
 
 // unbindConsumer deletes the consumer's APIBinding, disengaging its logical cluster
-// from the virtual workspace (the mid-life unbind that orphans provider children).
+// from the virtual workspace. kcp first deletes the consumer's instances and
+// waits for their finalizers.
 func (h *dynamicHarness) unbindConsumer(ctx context.Context, consumerPath logicalcluster.Path) {
 	GinkgoHelper()
 	binding := &apisv1alpha2.APIBinding{}

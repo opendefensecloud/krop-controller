@@ -27,8 +27,8 @@ const deletionRequeue = 5 * time.Second
 
 // livenessBeat is how often a deletion pass refreshes the liveness record while
 // it deletes a wave. A pass refreshes it when it starts; a wave of many slow
-// Deletes would otherwise outlast the sweeper's stale window (orphanStaleAfter,
-// 5m) before the pass ends, and the sweeper would delete without order.
+// Deletes would otherwise outlast the sweeper's stale window
+// (--orphan-sweep-stale-after, 5m) before the pass ends.
 const livenessBeat = time.Minute
 
 // targetClients returns the client of every configured target: consumer,
