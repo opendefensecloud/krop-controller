@@ -130,6 +130,14 @@ func (f *fakeVW) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// requests returns a copy of the request paths, taken under the mutex.
+func (f *fakeVW) requests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]string(nil), f.paths...)
+}
+
 func probeScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
@@ -176,8 +184,10 @@ func TestVirtualWorkspaceProber(t *testing.T) {
 	gone := func() *fakeVW {
 		return &fakeVW{getStatus: 404, getBody: bodyNotFound, listPages: []string{bodyListEmpty}}
 	}
-	closed := httptest.NewServer(http.NotFoundHandler())
-	closed.Close()
+	// unreachable keeps its port for the whole test (a closed server's port can
+	// be reused by the next one) and aborts every connection without a response.
+	unreachable := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	t.Cleanup(unreachable.Close)
 	for _, tc := range []struct {
 		name string
 		vws  []*fakeVW
@@ -237,7 +247,7 @@ func TestVirtualWorkspaceProber(t *testing.T) {
 	})
 
 	t.Run("gone and unreachable", func(t *testing.T) {
-		got := proberFor(t, probeTarget.Export, serve(t, gone()), closed.URL).Probe(context.Background(), probeTarget)
+		got := proberFor(t, probeTarget.Export, serve(t, gone()), unreachable.URL).Probe(context.Background(), probeTarget)
 		if got.Verdict != VerdictUnproven {
 			t.Fatalf("Probe = %+v, want unproven", got)
 		}
@@ -249,12 +259,13 @@ func TestVirtualWorkspaceProber_RequestPaths(t *testing.T) {
 	p := proberFor(t, probeTarget.Export, serve(t, vw)+"/services/apiexport/root:provider/kubernetesclusters.krop.opendefense.cloud")
 
 	p.Probe(context.Background(), probeTarget)
+	paths := vw.requests()
 	want := []string{
 		"/services/apiexport/root:provider/kubernetesclusters.krop.opendefense.cloud/clusters/c1/apis/krop.opendefense.cloud/v1alpha1/namespaces/default/kubernetesclusters/demo",
 		"/services/apiexport/root:provider/kubernetesclusters.krop.opendefense.cloud/clusters/c1/apis/krop.opendefense.cloud/v1alpha1/namespaces/default/kubernetesclusters",
 	}
-	if len(vw.paths) != 2 || vw.paths[0] != want[0] || vw.paths[1] != want[1] {
-		t.Fatalf("paths = %v, want %v", vw.paths, want)
+	if len(paths) != 2 || paths[0] != want[0] || paths[1] != want[1] {
+		t.Fatalf("paths = %v, want %v", paths, want)
 	}
 
 	t.Run("cluster-scoped instance", func(t *testing.T) {
@@ -262,8 +273,8 @@ func TestVirtualWorkspaceProber_RequestPaths(t *testing.T) {
 		target := probeTarget
 		target.Namespace = ""
 		proberFor(t, target.Export, serve(t, vw)).Probe(context.Background(), target)
-		if len(vw.paths) != 1 || vw.paths[0] != "/clusters/c1/apis/krop.opendefense.cloud/v1alpha1/kubernetesclusters/demo" {
-			t.Fatalf("paths = %v, want no namespace segment", vw.paths)
+		if paths := vw.requests(); len(paths) != 1 || paths[0] != "/clusters/c1/apis/krop.opendefense.cloud/v1alpha1/kubernetesclusters/demo" {
+			t.Fatalf("paths = %v, want no namespace segment", paths)
 		}
 	})
 }
@@ -312,8 +323,8 @@ func TestVirtualWorkspaceProber_NoProofWithoutEndpoints(t *testing.T) {
 		vw := &fakeVW{getStatus: 404, getBody: bodyNotFound, listPages: []string{bodyListEmpty}}
 		target := probeTarget
 		target.APIVersion = ""
-		if got := proberFor(t, target.Export, serve(t, vw)).Probe(context.Background(), target); got.Verdict != VerdictUnproven || len(vw.paths) != 0 {
-			t.Fatalf("Probe = %+v with %d requests, want unproven without any request", got, len(vw.paths))
+		if got := proberFor(t, target.Export, serve(t, vw)).Probe(context.Background(), target); got.Verdict != VerdictUnproven || len(vw.requests()) != 0 {
+			t.Fatalf("Probe = %+v with %d requests, want unproven without any request", got, len(vw.requests()))
 		}
 	})
 	t.Run("slice list fails", func(t *testing.T) {
