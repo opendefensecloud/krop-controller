@@ -83,6 +83,14 @@ func TestMergeClaims(t *testing.T) {
 	}
 }
 
+// A blueprint with only provider and host children has no claims; publishing
+// it must not panic.
+func TestMergeClaims_NoClaims(t *testing.T) {
+	if got := mergeClaims(nil, nil); len(got) != 0 {
+		t.Fatalf("mergeClaims(nil, nil) = %v, want no claims", got)
+	}
+}
+
 func TestValidateClaims(t *testing.T) {
 	tests := []struct {
 		name    string

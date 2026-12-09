@@ -59,6 +59,23 @@ controller:
   # -- Enable leader election (renders --leader-elect). Required for HA (replicaCount>1);
   # creates a coordination.k8s.io Lease in the provider workspace.
   leaderElect: false
+  # Orphan sweeper (ADR 0016). It deletes the provider and host children of an
+  # instance only when kcp proves the instance gone, or when its blueprint was
+  # deleted and its liveness record is older than unprovenAfter. A kcp outage or a
+  # broken virtual workspace never makes it delete anything.
+  orphanSweep:
+    # -- Run the orphan sweeper (renders --orphan-sweep-enabled). Liveness records
+    # are written either way.
+    enabled: true
+    # -- How long a liveness record may go unrefreshed before the sweeper asks kcp
+    # about its instance; also the startup grace period. At least 1m.
+    staleAfter: 5m
+    # -- How often the sweeper evaluates stale liveness records.
+    interval: 1m
+    # -- Sweep the instances of a deleted blueprint once their records are this old,
+    # counted from their last refresh, not from the deletion. "0" never sweeps
+    # without proof.
+    unprovenAfter: 168h
   # -- Additional CLI args passed verbatim to the manager container.
   extraArgs: []
 

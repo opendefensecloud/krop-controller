@@ -7,11 +7,8 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -30,56 +27,9 @@ const deletionRequeue = 5 * time.Second
 
 // livenessBeat is how often a deletion pass refreshes the liveness record while
 // it deletes a wave. A pass refreshes it when it starts; a wave of many slow
-// Deletes would otherwise outlast the sweeper's stale window (orphanStaleAfter,
-// 5m) before the pass ends, and the sweeper would delete without order.
+// Deletes would otherwise outlast the sweeper's stale window
+// (--orphan-sweep-stale-after, 5m) before the pass ends.
 const livenessBeat = time.Minute
-
-// ownedChild is one child of an instance found during deletion, with the node
-// and delete wave stamped on it at apply time (ADR 0015).
-type ownedChild struct {
-	target kropengine.Target
-	gvk    schema.GroupVersionKind
-	obj    *unstructured.Unstructured
-	// node is the blueprint resource ID, "" for a child applied before ADR 0015.
-	node string
-	wave int
-}
-
-// listFailure is a child list that failed in one target.
-type listFailure struct {
-	target kropengine.Target
-	err    error
-}
-
-// waveOf returns a child's delete wave. A missing, non-numeric or non-positive
-// value is wave 0, which is deleted after every positive wave.
-func waveOf(obj *unstructured.Unstructured) int {
-	wave, err := strconv.Atoi(obj.GetAnnotations()[kropengine.AnnotationDeleteWave])
-	if err != nil || wave < 0 {
-		return 0
-	}
-
-	return wave
-}
-
-// highestWave returns the highest wave among children and the children in it,
-// in their input order. Waves span all targets: a consumer child can depend on
-// a provider child.
-func highestWave(children []ownedChild) (int, []ownedChild) {
-	highest := 0
-	var in []ownedChild
-	for _, c := range children {
-		if c.wave > highest {
-			highest = c.wave
-			in = in[:0]
-		}
-		if c.wave == highest {
-			in = append(in, c)
-		}
-	}
-
-	return highest, in
-}
 
 // targetClients returns the client of every configured target: consumer,
 // provider, and host when a host client is set.
@@ -104,85 +54,36 @@ func (r *Reconciler) isLivenessRecord(target kropengine.Target, gvk schema.Group
 		obj.GetNamespace() == r.recordNamespace() && obj.GetName() == kropengine.LivenessRecordName(clusterName, instanceUID)
 }
 
-// deletionTargets is the order targets are listed and deleted in, so a pass is
-// deterministic.
-var deletionTargets = []kropengine.Target{kropengine.TargetConsumer, kropengine.TargetProvider, kropengine.TargetHost}
-
-// listOwnedChildren lists the instance's children (by the instance-uid label)
-// in every target, over each target's child GVKs from the graph (listChildKind
-// handles a kind the target no longer serves). Any other list error stops the
-// listing and is returned with its target: without every target's children the
-// highest wave is unknown, so the caller must delete nothing.
+// listOwnedChildren lists the instance's children in every target, over each
+// target's child GVKs from the graph, skipping its liveness record. A failed
+// list is returned with its target, and the caller must delete nothing.
 func (r *Reconciler) listOwnedChildren(ctx context.Context, clients map[kropengine.Target]client.Client, clusterName, instanceUID string) ([]ownedChild, *listFailure) {
-	sel := client.MatchingLabels{kropengine.LabelInstanceUID: instanceUID}
-	var out []ownedChild
-	for _, target := range deletionTargets {
-		cl, ok := clients[target]
-		if !ok {
-			continue
-		}
-		for _, gvk := range r.childGVKs(target) {
-			items, listed, err := r.listChildKind(ctx, cl, target, gvk, sel, clusterName)
-			if err != nil {
-				return nil, &listFailure{target: target, err: fmt.Errorf("listing %s children: %w", gvk.Kind, err)}
-			}
-			for i := range items {
-				obj := &items[i]
-				if r.isLivenessRecord(target, listed, obj, clusterName, instanceUID) {
-					continue
-				}
-				out = append(out, ownedChild{
-					target: target,
-					gvk:    listed,
-					obj:    obj,
-					node:   obj.GetAnnotations()[kropengine.AnnotationNodeID],
-					wave:   waveOf(obj),
-				})
-			}
-		}
+	l := childLister{
+		clients: clients,
+		discovery: func(ctx context.Context, target kropengine.Target) (discovery.DiscoveryInterface, error) {
+			return r.discoveryFor(ctx, target, clusterName)
+		},
+		skip: func(target kropengine.Target, gvk schema.GroupVersionKind, obj *unstructured.Unstructured) bool {
+			return r.isLivenessRecord(target, gvk, obj, clusterName, instanceUID)
+		},
 	}
 
-	return out, nil
+	return l.list(ctx, r.graphKinds(), instanceUID)
 }
 
-// listChildKind lists one child kind and returns the GVK it was listed
-// through. A kind the target no longer serves in gvk's version fails the List
-// with NoMatch, or with NotFound while the REST mapper still caches it (a List
-// never returns NotFound for an empty result). The target's discovery then
-// decides: a kind served in another version still has its objects, so they are
-// listed through that version; a kind served in no version has none left. A
-// target without discovery (only in tests) counts an unserved kind as empty.
-func (r *Reconciler) listChildKind(ctx context.Context, cl client.Client, target kropengine.Target, gvk schema.GroupVersionKind, sel client.ListOption, clusterName string) ([]unstructured.Unstructured, schema.GroupVersionKind, error) {
-	items, err := listKind(ctx, cl, gvk, sel)
-	if err == nil || (!meta.IsNoMatchError(err) && !apierrors.IsNotFound(err)) {
-		return items, gvk, err
+// graphKinds returns the child GVKs of every target from the graph.
+func (r *Reconciler) graphKinds() map[kropengine.Target][]schema.GroupVersionKind {
+	kinds := map[kropengine.Target][]schema.GroupVersionKind{}
+	for _, target := range deletionTargets {
+		kinds[target] = r.childGVKs(target)
 	}
-	d, derr := r.discoveryFor(ctx, target, clusterName)
-	if derr != nil {
-		return nil, gvk, fmt.Errorf("discovery client: %w", derr)
-	}
-	if d == nil {
-		return nil, gvk, nil
-	}
-	version, derr := servedVersion(d, gvk.GroupKind())
-	switch {
-	case derr != nil:
-		return nil, gvk, fmt.Errorf("discovering served versions: %w", derr)
-	case version == "":
-		return nil, gvk, nil
-	case version == gvk.Version:
-		// Discovery serves the version the List was refused for: the two
-		// disagree while a CRD changes. Fail the pass; the next one retries.
-		return nil, gvk, err
-	}
-	served := schema.GroupVersionKind{Group: gvk.Group, Version: version, Kind: gvk.Kind}
-	items, err = listKind(ctx, cl, served, sel)
 
-	return items, served, err
+	return kinds
 }
 
 // discoveryFor returns the target's discovery: the consumer's logical cluster
-// through ConsumerDiscovery, the provider and host from Discovery.
+// through ConsumerDiscovery, the provider and host from Discovery. A target
+// without discovery (only in tests) counts an unserved kind as empty.
 func (r *Reconciler) discoveryFor(ctx context.Context, target kropengine.Target, clusterName string) (discovery.DiscoveryInterface, error) {
 	if target == kropengine.TargetConsumer {
 		if r.ConsumerDiscovery == nil {
@@ -193,49 +94,6 @@ func (r *Reconciler) discoveryFor(ctx context.Context, target kropengine.Target,
 	}
 
 	return r.Discovery[target], nil
-}
-
-func listKind(ctx context.Context, cl client.Client, gvk schema.GroupVersionKind, sel client.ListOption) ([]unstructured.Unstructured, error) {
-	list := &unstructured.UnstructuredList{}
-	list.SetGroupVersionKind(gvk)
-	if err := cl.List(ctx, list, sel); err != nil {
-		return nil, err
-	}
-
-	return list.Items, nil
-}
-
-// servedVersion returns a version discovery serves gk in, the group's
-// preferred version first, or "" when no version serves it.
-func servedVersion(d discovery.DiscoveryInterface, gk schema.GroupKind) (string, error) {
-	groups, err := d.ServerGroups()
-	if err != nil {
-		return "", err
-	}
-	for _, g := range groups.Groups {
-		if g.Name != gk.Group {
-			continue
-		}
-		for _, v := range append([]metav1.GroupVersionForDiscovery{g.PreferredVersion}, g.Versions...) {
-			if v.GroupVersion == "" {
-				continue
-			}
-			resources, err := d.ServerResourcesForGroupVersion(v.GroupVersion)
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			if err != nil {
-				return "", err
-			}
-			for _, res := range resources.APIResources {
-				if res.Kind == gk.Kind && !strings.Contains(res.Name, "/") {
-					return v.Version, nil
-				}
-			}
-		}
-	}
-
-	return "", nil
 }
 
 // reconcileDeletion runs one deletion pass for an instance that carries the
@@ -254,7 +112,7 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, consumerClient clien
 	children, failure := r.listOwnedChildren(ctx, r.targetClients(consumerClient), clusterName, instanceUID)
 	if failure != nil {
 		r.writeDeletionStatus(ctx, consumerClient, inst, reasonDeletionFailed, r.listFailureMessage(failure, instanceUID))
-		r.deletionFailed(ctx, clusterName, instanceUID, failure.err)
+		r.deletionFailed(ctx, clusterName, inst, failure.err)
 
 		return kropengine.Result{RequeueAfter: deletionRequeue}, nil
 	}
@@ -271,11 +129,11 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, consumerClient clien
 		return kropengine.Result{}, consumerClient.Update(ctx, inst)
 	}
 
-	r.refreshLiveness(ctx, clusterName, instanceUID)
+	r.refreshLiveness(ctx, clusterName, inst)
 	last := r.now()
 	beat := func() {
 		if r.now().Sub(last) >= livenessBeat {
-			r.refreshLiveness(ctx, clusterName, instanceUID)
+			r.refreshLiveness(ctx, clusterName, inst)
 			last = r.now()
 		}
 	}
@@ -285,7 +143,7 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, consumerClient clien
 
 	if deleteErr != nil {
 		r.writeDeletionStatus(ctx, consumerClient, inst, reasonDeletionFailed, deleteErr.message)
-		r.deletionFailed(ctx, clusterName, instanceUID, deleteErr.err)
+		r.deletionFailed(ctx, clusterName, inst, deleteErr.err)
 
 		return kropengine.Result{RequeueAfter: deletionRequeue}, nil
 	}
@@ -297,9 +155,9 @@ func (r *Reconciler) reconcileDeletion(ctx context.Context, consumerClient clien
 // deletionFailed logs a failed deletion pass at the default level, with the raw
 // error the consumer's status only refers to, and keeps the liveness record
 // fresh: the deletion is still live.
-func (r *Reconciler) deletionFailed(ctx context.Context, clusterName, instanceUID string, err error) {
+func (r *Reconciler) deletionFailed(ctx context.Context, clusterName string, inst *unstructured.Unstructured, err error) {
 	log.FromContext(ctx).Error(err, "deletion pass failed")
-	r.refreshLiveness(ctx, clusterName, instanceUID)
+	r.refreshLiveness(ctx, clusterName, inst)
 }
 
 // now is the reconciler's clock; tests set clock.
@@ -313,8 +171,8 @@ func (r *Reconciler) now() time.Time {
 
 // refreshLiveness writes the liveness record on a deletion pass. A failed write
 // is logged and the pass goes on: the next pass, 5s later, writes again.
-func (r *Reconciler) refreshLiveness(ctx context.Context, clusterName, instanceUID string) {
-	if err := r.writeLivenessRecord(ctx, clusterName, instanceUID); err != nil {
+func (r *Reconciler) refreshLiveness(ctx context.Context, clusterName string, inst *unstructured.Unstructured) {
+	if err := r.writeLivenessRecord(ctx, clusterName, inst); err != nil {
 		log.FromContext(ctx).Error(err, "refreshing liveness record during deletion")
 	}
 }
@@ -326,40 +184,18 @@ type deleteFailure struct {
 	message string
 }
 
-// deleteWave deletes every child of the wave that is not already terminating.
-// A failing Delete does not stop its siblings; the first failure is returned.
-// beat runs after every Delete, to keep the liveness record fresh.
-// NotFound counts as deleted. Deletions krop started are logged per target.
+// deleteWave deletes the wave (see the package-level deleteWave) and describes
+// its first failure for the consumer.
 func (r *Reconciler) deleteWave(ctx context.Context, consumerClient client.Client, inWave []ownedChild, instanceUID string, beat func()) *deleteFailure {
-	clients := r.targetClients(consumerClient)
-	deleted := map[kropengine.Target]*deletedChildren{}
-	var first *deleteFailure
-	for _, c := range inWave {
-		if c.obj.GetDeletionTimestamp() != nil {
-			continue
-		}
-		err := clients[c.target].Delete(ctx, c.obj)
-		beat()
-		if client.IgnoreNotFound(err) != nil {
-			if first == nil {
-				first = &deleteFailure{err: fmt.Errorf("deleting %s %s: %w", c.gvk.Kind, c.obj.GetName(), err),
-					message: r.deleteFailureMessage(c, err, instanceUID)}
-			}
-
-			continue
-		}
-		if deleted[c.target] == nil {
-			deleted[c.target] = &deletedChildren{}
-		}
-		deleted[c.target].add(kropengine.GVKString(c.gvk), c.obj, err)
-	}
-	for _, target := range deletionTargets {
-		if d := deleted[target]; d != nil {
-			d.log(ctx, "deleted children", target)
-		}
+	f := deleteWave(ctx, r.targetClients(consumerClient), inWave, beat)
+	if f == nil {
+		return nil
 	}
 
-	return first
+	return &deleteFailure{
+		err:     fmt.Errorf("deleting %s %s: %w", f.child.gvk.Kind, f.child.obj.GetName(), f.err),
+		message: r.deleteFailureMessage(f.child, f.err, instanceUID),
+	}
 }
 
 // deleteFailureMessage describes a failed Delete for the consumer: the API

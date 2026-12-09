@@ -3,36 +3,38 @@
 
 package registrar_test
 
-// 5c-2 orphan-sweep e2e — mid-life unbind reclaimed by the Sweeper.
+// Orphan sweep against real kcp (ADR 0016), with the waveapp blueprint: two
+// provider children in two delete waves (`dependent` before `base`).
 //
-// This is the scenario that would have caught C1 and C2. A consumer instance
-// materializes a provider AgentRequest + a liveness record in the provider
-// workspace. The consumer then UNBINDS the APIExport mid-life: the virtual
-// workspace disengages that logical cluster, so the instance reconciler stops
-// touching the record and the provider child would orphan forever. The Sweeper,
-// running against the real provider-workspace client, finds the stale record and
-// reclaims the provider child + record.
-//
-// C1 is directly exercised: the consumer ConfigMap PENDS forever here (its token
-// is never set), so every reconcile pass is INCOMPLETE — yet the liveness record
-// must still exist to sweep against (C1: the record is written even on pending
-// passes). C2 (startup grace) is exercised by the Sweeper's real-time grace window.
-//
-// NEGATIVE: a second, still-BOUND instance's record is kept fresh by the running
-// manager's heartbeat, so it must survive the same sweeps that reclaim the orphan.
+//   - Unbind: kcp deletes the instance and waits for krop's finalizer, which
+//     deletes the children. No sweeper is involved.
+//   - Finalizer stripped while krop is down (the only real orphan): kept while
+//     the virtual workspace is unreachable; once it answers, swept on proof,
+//     in wave order, and the liveness record last.
+//   - Blueprint deleted: kcp cannot prove anything, so nothing is swept until
+//     the unproven fallback.
+//   - Blueprint deleted and restored: nothing is swept, and the instance is
+//     reconciled again.
 
 import (
 	"context"
+	"errors"
+	"net"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/kcp-dev/logicalcluster/v3"
 	"github.com/kcp-dev/multicluster-provider/envtest"
-	tenancyv1alpha1 "github.com/kcp-dev/sdk/apis/tenancy/v1alpha1"
+	apisv1alpha2 "github.com/kcp-dev/sdk/apis/apis/v1alpha2"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kropctrl "go.opendefense.cloud/krop-controller/internal/controller"
 	kropengine "go.opendefense.cloud/krop-controller/internal/engine"
@@ -41,129 +43,306 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-var _ = Describe("5c-2 orphan sweep on mid-life unbind", Ordered, func() {
-	var (
-		ctx = context.Background()
-		h   *dynamicHarness
+const (
+	waveAppBlueprintPath = "../../test/fixtures/blueprint-waveapp-rgd.yaml"
+	waveAppBindingPath   = "../../test/fixtures/apibinding-waveapp.yaml"
+	// testHold is a finalizer the test puts on a child to keep its wave open.
+	testHold = "test.krop.opendefense.cloud/hold"
+)
 
-		agentGVK = schema.GroupVersionKind{Group: "fulfil.krop.opendefense.cloud", Version: "v1alpha1", Kind: "AgentRequest"}
-		cmGVK    = schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}
+var (
+	agentGVK     = schema.GroupVersionKind{Group: "fulfil.krop.opendefense.cloud", Version: "v1alpha1", Kind: "AgentRequest"}
+	configMapGVK = schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}
+	waveAppGVK   = schema.GroupVersionKind{Group: "krop.opendefense.cloud", Version: "v1alpha1", Kind: "WaveApp"}
+)
 
-		orphanPath logicalcluster.Path
-		orphanWS   *tenancyv1alpha1.Workspace
-		freshPath  logicalcluster.Path
-		freshWS    *tenancyv1alpha1.Workspace
-	)
-
-	// createKC creates a region-eu KubernetesCluster instance in the given consumer.
-	createKC := func(path logicalcluster.Path, name string) {
-		inst := &unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "krop.opendefense.cloud/v1alpha1", "kind": "KubernetesCluster",
-			"metadata": map[string]any{"name": name, "namespace": "default"},
-			"spec":     map[string]any{"region": "eu"},
-		}}
-		Expect(h.cli.Cluster(path).Create(ctx, inst)).To(Succeed())
+func waveAppHarnessOptions() harnessOptions {
+	return harnessOptions{
+		blueprintFile: waveAppBlueprintPath,
+		blueprintObj:  "waveapp",
+		exportName:    "waveapps.krop.opendefense.cloud",
+		instanceGVK:   waveAppGVK,
+		instanceList:  schema.GroupVersionKind{Group: waveAppGVK.Group, Version: waveAppGVK.Version, Kind: "WaveAppList"},
+		bindingFile:   waveAppBindingPath,
+		bindingName:   "waveapps",
 	}
+}
 
-	recordExists := func(name string) bool {
-		rec := &unstructured.Unstructured{}
-		rec.SetGroupVersionKind(cmGVK)
-		err := h.providerClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: name}, rec)
-		if err == nil {
-			return true
+// waveApp is one WaveApp instance and the names of what krop made for it.
+type waveApp struct {
+	path      logicalcluster.Path
+	name      string
+	uid       string
+	base      string // AgentRequest, the lower wave
+	dependent string // ConfigMap, the higher wave
+	record    string
+}
+
+// sweepTest bundles a harness with the helpers the specs share.
+type sweepTest struct {
+	ctx context.Context
+	h   *dynamicHarness
+}
+
+// createWaveApp creates an instance in the consumer and waits until both
+// provider children and the liveness record exist.
+func (t *sweepTest) createWaveApp(path logicalcluster.Path, cluster, name string) *waveApp {
+	GinkgoHelper()
+	inst := &unstructured.Unstructured{}
+	inst.SetGroupVersionKind(waveAppGVK)
+	inst.SetNamespace("default")
+	inst.SetName(name)
+	Expect(unstructured.SetNestedField(inst.Object, "eu", "spec", "region")).To(Succeed())
+	Expect(t.h.cli.Cluster(path).Create(t.ctx, inst)).To(Succeed())
+	app := &waveApp{
+		path:      path,
+		name:      name,
+		uid:       t.h.getInstanceUID(t.ctx, path, name),
+		base:      kropengine.ProviderChildName(cluster, name, "eu-base"),
+		dependent: kropengine.ProviderChildName(cluster, name, "eu-dependent"),
+	}
+	app.record = kropengine.LivenessRecordName(cluster, app.uid)
+	envtest.Eventually(GinkgoT(), func() (bool, string) {
+		switch {
+		case !t.exists(agentGVK, app.base):
+			return false, "base not created"
+		case !t.exists(configMapGVK, app.dependent):
+			return false, "dependent not created"
+		case !t.exists(configMapGVK, app.record):
+			return false, "liveness record not written"
 		}
-		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "unexpected error getting liveness record: %v", err)
 
-		return false
+		return true, ""
+	}, wait.ForeverTestTimeout, 200*time.Millisecond, "instance never materialized")
+
+	return app
+}
+
+// get returns a provider-workspace object, or nil when it does not exist.
+func (t *sweepTest) get(gvk schema.GroupVersionKind, name string) *unstructured.Unstructured {
+	GinkgoHelper()
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(gvk)
+	err := t.h.providerClient.Get(t.ctx, client.ObjectKey{Namespace: "default", Name: name}, u)
+	if apierrors.IsNotFound(err) {
+		return nil
 	}
+	Expect(err).NotTo(HaveOccurred())
 
-	// waitProviderMaterialized blocks until the instance's provider AgentRequest AND
-	// its liveness record both exist in the provider workspace. The liveness record
-	// existing DESPITE the pending (incomplete) consumer child is the C1 assertion.
-	waitProviderMaterialized := func(cluster, instance, uid string) (agentName, recordName string) {
-		agentName = kropengine.ProviderChildName(cluster, instance, "eu-agent")
-		recordName = kropengine.LivenessRecordName(cluster, uid)
+	return u
+}
+
+func (t *sweepTest) exists(gvk schema.GroupVersionKind, name string) bool {
+	GinkgoHelper()
+
+	return t.get(gvk, name) != nil
+}
+
+// untouched reports whether the object exists and is not being deleted.
+func (t *sweepTest) untouched(gvk schema.GroupVersionKind, name string) bool {
+	GinkgoHelper()
+	u := t.get(gvk, name)
+
+	return u != nil && u.GetDeletionTimestamp() == nil
+}
+
+func (t *sweepTest) terminating(gvk schema.GroupVersionKind, name string) bool {
+	GinkgoHelper()
+	u := t.get(gvk, name)
+
+	return u != nil && u.GetDeletionTimestamp() != nil
+}
+
+// allUntouched reports whether the app's children and record all exist and
+// none is being deleted.
+func (t *sweepTest) allUntouched(app *waveApp) bool {
+	GinkgoHelper()
+
+	return t.untouched(agentGVK, app.base) && t.untouched(configMapGVK, app.dependent) && t.untouched(configMapGVK, app.record)
+}
+
+func (t *sweepTest) lastReconciled(app *waveApp) string {
+	GinkgoHelper()
+	rec := t.get(configMapGVK, app.record)
+	Expect(rec).NotTo(BeNil(), "liveness record missing")
+	last, _, _ := unstructured.NestedString(rec.Object, "data", "lastReconciled")
+
+	return last
+}
+
+// setFinalizers replaces a provider child's finalizers.
+func (t *sweepTest) setFinalizers(gvk schema.GroupVersionKind, name string, finalizers ...string) {
+	GinkgoHelper()
+	u := t.get(gvk, name)
+	Expect(u).NotTo(BeNil())
+	u.SetFinalizers(finalizers)
+	Expect(t.h.providerClient.Update(t.ctx, u)).To(Succeed())
+}
+
+// deleteWithoutKrop deletes the instance while krop is not running and strips
+// krop's finalizer by hand, then starts krop again: the one way to orphan
+// children.
+func (t *sweepTest) deleteWithoutKrop(app *waveApp) {
+	GinkgoHelper()
+	export := t.h.opts.exportName
+	t.h.sup.Stop(export)
+	Eventually(func() bool { return t.h.sup.Running(export) }).Should(BeFalse())
+	inst := &unstructured.Unstructured{}
+	inst.SetGroupVersionKind(waveAppGVK)
+	Expect(t.h.cli.Cluster(app.path).Get(t.ctx, client.ObjectKey{Namespace: "default", Name: app.name}, inst)).To(Succeed())
+	Expect(t.h.cli.Cluster(app.path).Delete(t.ctx, inst)).To(Succeed())
+	Expect(t.h.cli.Cluster(app.path).Patch(t.ctx, inst,
+		client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`)))).To(Succeed())
+	Eventually(func() bool {
+		err := t.h.cli.Cluster(app.path).Get(t.ctx, client.ObjectKey{Namespace: "default", Name: app.name}, inst)
+
+		return apierrors.IsNotFound(err)
+	}, 10*time.Second).Should(BeTrue(), "instance not gone after its finalizer was stripped")
+	t.h.sup.Ensure(t.h.rootCtx, export)
+}
+
+// deleteBlueprint deletes the blueprint; the registrar deletes its APIExport,
+// and krop stops serving it (as cmd/controller's OnDeleted does).
+func (t *sweepTest) deleteBlueprint() {
+	GinkgoHelper()
+	t.h.reg.OnDeleted = func(export string) { t.h.sup.Stop(export) }
+	bp := &unstructured.Unstructured{}
+	bp.SetGroupVersionKind(schema.GroupVersionKind{Group: "krop.opendefense.cloud", Version: "v1alpha1", Kind: "ResourceGraphDefinition"})
+	Expect(t.h.providerClient.Get(t.ctx, client.ObjectKey{Name: t.h.opts.blueprintObj}, bp)).To(Succeed())
+	Expect(t.h.providerClient.Delete(t.ctx, bp)).To(Succeed())
+	_, err := t.h.reg.Reconcile(t.ctx, reconcile.Request{Name: t.h.opts.blueprintObj})
+	Expect(err).NotTo(HaveOccurred())
+	Expect(t.h.sup.Running(t.h.opts.exportName)).To(BeFalse())
+}
+
+// startSweeper runs a Sweeper with test timings until the spec ends, and
+// returns a func that stops it. A nil cfg probes with the harness's config; a
+// zero interval is one second.
+func (t *sweepTest) startSweeper(unprovenAfter, interval time.Duration, cfg *rest.Config) (stop func()) {
+	GinkgoHelper()
+	if cfg == nil {
+		cfg = t.h.cfg
+	}
+	if interval == 0 {
+		interval = time.Second
+	}
+	s := &kropctrl.Sweeper{
+		ProviderClient:  t.h.providerClient,
+		Prober:          &kropctrl.VirtualWorkspaceProber{ProviderClient: t.h.providerClient, Config: cfg},
+		RecordNamespace: "default",
+		StaleAfter:      3 * time.Second, // the harness requeues a live instance every second
+		SweepInterval:   interval,
+		UnprovenAfter:   unprovenAfter,
+	}
+	// V(1) shows every kept record's verdict and reason when a spec fails.
+	logger := funcr.New(func(prefix, args string) { GinkgoWriter.Println(prefix, args) }, funcr.Options{Verbosity: 1})
+	ctx, cancel := context.WithCancel(log.IntoContext(t.ctx, logger))
+	done := make(chan struct{})
+	go func() {
+		defer GinkgoRecover()
+		defer close(done)
+		Expect(s.Start(ctx)).To(Succeed())
+	}()
+	stop = func() { cancel(); <-done }
+	DeferCleanup(stop)
+
+	return stop
+}
+
+var _ = Describe("Orphan sweep against kcp", func() {
+	var t *sweepTest
+
+	BeforeEach(func() {
+		t = &sweepTest{ctx: context.Background()}
+		t.h = startDynamicHarness(t.ctx, waveAppHarnessOptions())
+		DeferCleanup(func() { t.h.cancel() })
+	})
+
+	It("leaves an unbind to krop's finalizer, which deletes everything without the sweeper", func() {
+		app := t.createWaveApp(t.h.consumerPath, t.h.consumerWS.Spec.Cluster, "unbound")
+
+		t.h.unbindConsumer(t.ctx, t.h.consumerPath)
+
 		envtest.Eventually(GinkgoT(), func() (bool, string) {
-			if !h.providerChildExists(ctx, agentGVK, agentName) {
-				return false, "provider AgentRequest not yet created"
+			switch {
+			case t.exists(configMapGVK, app.dependent), t.exists(agentGVK, app.base):
+				return false, "children still exist"
+			case t.exists(configMapGVK, app.record):
+				return false, "liveness record still exists"
 			}
-			if !recordExists(recordName) {
-				return false, "liveness record not yet written (C1)"
+			binding := &apisv1alpha2.APIBinding{}
+			if err := t.h.cli.Cluster(t.h.consumerPath).Get(t.ctx, client.ObjectKey{Name: "waveapps"}, binding); !apierrors.IsNotFound(err) {
+				return false, "binding still exists"
 			}
 
 			return true, ""
-		}, wait.ForeverTestTimeout, 200*time.Millisecond, "provider child + liveness record never materialized")
-
-		return agentName, recordName
-	}
-
-	BeforeAll(func() {
-		h = startDynamicHarness(ctx, kubernetesClusterHarnessOptions())
-		orphanPath, orphanWS = h.consumerPath, h.consumerWS
-		freshPath, freshWS = h.bindConsumer(ctx)
+		}, 30*time.Second, 200*time.Millisecond, "unbind did not clean up through the finalizer")
 	})
 
-	AfterAll(func() {
-		if h != nil {
-			h.cancel()
+	It("keeps an orphan while kcp is unreachable, then sweeps it on proof in wave order", func() {
+		orphan := t.createWaveApp(t.h.consumerPath, t.h.consumerWS.Spec.Cluster, "orphan")
+		livePath, liveWS := t.h.bindConsumer(t.ctx)
+		live := t.createWaveApp(livePath, liveWS.Spec.Cluster, "live")
+		t.setFinalizers(configMapGVK, orphan.dependent, testHold)
+
+		t.deleteWithoutKrop(orphan)
+
+		By("an unreachable virtual workspace proves nothing, and the unproven fallback does not apply to it")
+		unreachable := rest.CopyConfig(t.h.cfg)
+		unreachable.Dial = func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("virtual workspace unreachable")
 		}
-	})
+		stop := t.startSweeper(time.Second, 0, unreachable)
+		Consistently(func() bool { return t.allUntouched(orphan) }, 10*time.Second, 250*time.Millisecond).
+			Should(BeTrue(), "swept although kcp could not be asked")
+		stop()
 
-	It("sweeps the orphaned provider child + record while a fresh instance survives", func() {
-		// Both instances leave their consumer ConfigMap pending (token never set), so
-		// every pass is INCOMPLETE — the liveness record must still be written (C1).
-		createKC(orphanPath, "orphan")
-		createKC(freshPath, "fresh")
-
-		orphanUID := h.getInstanceUID(ctx, orphanPath, "orphan")
-		freshUID := h.getInstanceUID(ctx, freshPath, "fresh")
-
-		orphanAgent, orphanRecord := waitProviderMaterialized(orphanWS.Spec.Cluster, "orphan", orphanUID)
-		freshAgent, freshRecord := waitProviderMaterialized(freshWS.Spec.Cluster, "fresh", freshUID)
-
-		// Mid-life unbind: delete the orphan consumer's APIBinding. The vw disengages
-		// its logical cluster, so its reconciler stops refreshing the record.
-		h.unbindConsumer(ctx, orphanPath)
-
-		// Right after unbind the provider child still exists (nothing has reclaimed it).
-		Expect(h.providerChildExists(ctx, agentGVK, orphanAgent)).To(BeTrue(),
-			"orphaned provider child must still exist immediately after unbind")
-
-		// A Sweeper on the real provider client. StaleAfter (8s) sits comfortably above
-		// the ~1s reconcile heartbeat that keeps the still-bound fresh instance's record
-		// fresh; it also doubles as the startup grace window (C2), so the first sweeps
-		// no-op until real time has advanced a full StaleAfter past the sweeper start.
-		sweeper := &kropctrl.Sweeper{
-			ProviderClient:  h.providerClient,
-			RecordNamespace: "default",
-			StaleAfter:      8 * time.Second,
-		}
-
-		// Poll Sweep directly. Once the grace window closes and the orphan record has
-		// gone stale, the orphan's provider child + record are reclaimed. The fresh
-		// instance's manager keeps beating (~1s), so its record never goes stale.
-		envtest.Eventually(GinkgoT(), func() (bool, string) {
-			if err := sweeper.Sweep(ctx); err != nil {
-				return false, "sweep error: " + err.Error()
-			}
-			if h.providerChildExists(ctx, agentGVK, orphanAgent) {
-				return false, "orphan provider child not yet swept"
-			}
-			if recordExists(orphanRecord) {
-				return false, "orphan liveness record not yet swept"
-			}
-
-			return true, ""
-		}, 60*time.Second, 500*time.Millisecond, "orphaned provider child + record were never swept")
-
-		// NEGATIVE: the fresh, still-bound instance's provider child + record survive —
-		// its record's lastReconciled stays recent via the manager heartbeat. Keep
-		// sweeping for a few more seconds and assert it holds throughout.
+		By("a reachable virtual workspace proves the instance gone: the highest wave goes first")
+		t.startSweeper(0, 0, nil)
+		Eventually(func() bool { return t.terminating(configMapGVK, orphan.dependent) }, 20*time.Second, 250*time.Millisecond).
+			Should(BeTrue(), "the dependent wave was never deleted")
 		Consistently(func() bool {
-			Expect(sweeper.Sweep(ctx)).To(Succeed())
+			return t.untouched(agentGVK, orphan.base) && t.untouched(configMapGVK, orphan.record)
+		}, 5*time.Second, 250*time.Millisecond).Should(BeTrue(), "the base wave or the record went while the dependent wave was still deleting")
 
-			return h.providerChildExists(ctx, agentGVK, freshAgent) && recordExists(freshRecord)
-		}, 3*time.Second, 500*time.Millisecond).Should(BeTrue(),
-			"fresh instance's provider child/record must survive the sweep")
+		By("once the dependent wave is gone, the base wave and then the record go")
+		t.setFinalizers(configMapGVK, orphan.dependent)
+		Eventually(func() bool {
+			return !t.exists(configMapGVK, orphan.dependent) && !t.exists(agentGVK, orphan.base) && !t.exists(configMapGVK, orphan.record)
+		}, 20*time.Second, 250*time.Millisecond).Should(BeTrue(), "the sweep did not finish")
+
+		Expect(t.allUntouched(live)).To(BeTrue(), "a live instance in another consumer lost something")
+	})
+
+	It("keeps a deleted blueprint's children until the unproven fallback", func() {
+		app := t.createWaveApp(t.h.consumerPath, t.h.consumerWS.Spec.Cluster, "unserved")
+
+		t.deleteBlueprint()
+		t.startSweeper(25*time.Second, 0, nil)
+
+		Consistently(func() bool { return t.allUntouched(app) }, 15*time.Second, 250*time.Millisecond).
+			Should(BeTrue(), "swept a deleted blueprint's instance before the fallback")
+		Eventually(func() bool {
+			return !t.exists(configMapGVK, app.dependent) && !t.exists(agentGVK, app.base) && !t.exists(configMapGVK, app.record)
+		}, 40*time.Second, 250*time.Millisecond).Should(BeTrue(), "the fallback never swept")
+	})
+
+	It("keeps everything when a deleted blueprint is restored", func() {
+		app := t.createWaveApp(t.h.consumerPath, t.h.consumerWS.Spec.Cluster, "restored")
+		// Passes 200ms apart, so the sweeper probes all through the restore:
+		// first there is no endpoint slice (unproven), then kcp serves the
+		// instance again (alive) until krop has rewritten its record.
+		t.startSweeper(0, 200*time.Millisecond, nil)
+
+		t.deleteBlueprint()
+		time.Sleep(8 * time.Second) // the record goes stale and is probed while the export is gone
+		before := t.lastReconciled(app)
+		applyFile(t.ctx, t.h.cli, t.h.providerPath, t.h.opts.blueprintFile)
+		_, err := t.h.reg.Reconcile(t.ctx, reconcile.Request{Name: t.h.opts.blueprintObj})
+		Expect(err).NotTo(HaveOccurred())
+
+		Consistently(func() bool { return t.allUntouched(app) }, 15*time.Second, 250*time.Millisecond).
+			Should(BeTrue(), "swept an instance whose blueprint came back")
+		Expect(t.lastReconciled(app)).NotTo(Equal(before), "the instance was not reconciled again after the restore")
 	})
 })

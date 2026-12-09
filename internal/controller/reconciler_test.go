@@ -122,7 +122,7 @@ func TestPruneChildren_DeletesStaleKeepsApplied(t *testing.T) {
 		}},
 	}
 	lg, sink := testlog.New(0)
-	if err := r.pruneChildren(log.IntoContext(context.Background(), lg), consumer, uid, applied); err != nil {
+	if err := r.pruneChildren(log.IntoContext(context.Background(), lg), consumer, "cluster1", uid, applied); err != nil {
 		t.Fatalf("pruneChildren: %v", err)
 	}
 
@@ -165,7 +165,7 @@ func TestPruneChildren_TerminatingChildNotLogged(t *testing.T) {
 	r := &Reconciler{Graph: graphWithConfigMapNode(), ProviderClient: fake.NewClientBuilder().Build(), InstanceGVK: testGVK, BlueprintName: "bp"}
 
 	lg, sink := testlog.New(0)
-	if err := r.pruneChildren(log.IntoContext(context.Background(), lg), consumer, uid, nil); err != nil {
+	if err := r.pruneChildren(log.IntoContext(context.Background(), lg), consumer, "cluster1", uid, nil); err != nil {
 		t.Fatalf("pruneChildren: %v", err)
 	}
 	if n := len(sink.Find("pruned children")); n != 0 {
@@ -186,7 +186,7 @@ func TestPruneChildren_NotFoundNotLogged(t *testing.T) {
 	r := &Reconciler{Graph: graphWithConfigMapNode(), ProviderClient: fake.NewClientBuilder().Build(), InstanceGVK: testGVK, BlueprintName: "bp"}
 
 	lg, sink := testlog.New(0)
-	if err := r.pruneChildren(log.IntoContext(context.Background(), lg), consumer, uid, nil); err != nil {
+	if err := r.pruneChildren(log.IntoContext(context.Background(), lg), consumer, "cluster1", uid, nil); err != nil {
 		t.Fatalf("pruneChildren: %v", err)
 	}
 	if n := len(sink.Find("pruned children")); n != 0 {
@@ -216,7 +216,7 @@ func TestLivenessRecord_WriteThenDelete(t *testing.T) {
 	}
 
 	// Write creates the record with the expected labels + data.
-	if err := r.writeLivenessRecord(context.Background(), "cluster1", "uid-1"); err != nil {
+	if err := r.writeLivenessRecord(context.Background(), "cluster1", mkInstance("demo", false)); err != nil {
 		t.Fatalf("writeLivenessRecord: %v", err)
 	}
 	name := kropengine.LivenessRecordName("cluster1", "uid-1")
@@ -236,7 +236,7 @@ func TestLivenessRecord_WriteThenDelete(t *testing.T) {
 	}
 
 	// A second write updates (upserts), not errors.
-	if err := r.writeLivenessRecord(context.Background(), "cluster1", "uid-1"); err != nil {
+	if err := r.writeLivenessRecord(context.Background(), "cluster1", mkInstance("demo", false)); err != nil {
 		t.Fatalf("second writeLivenessRecord: %v", err)
 	}
 

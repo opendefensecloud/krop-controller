@@ -60,6 +60,10 @@ The binary (`cmd/controller/main.go`) accepts:
 | `--leader-election-namespace` | `$POD_NAMESPACE` → `default` | namespace of the leader-election Lease (in the provider workspace) |
 | `--zap-log-level`, `--zap-devel`, `--zap-encoder`, … | production JSON | zap logging (controller-runtime) |
 | `--zap-stacktrace-level` | `panic` | level from which lines carry a Go stack trace; `error` restores controller-runtime's default |
+| `--orphan-sweep-enabled` | `true` | run the orphan sweeper; liveness records are written either way |
+| `--orphan-sweep-stale-after` | `5m` | how long a liveness record may go unrefreshed before the sweeper asks kcp about its instance; also the startup grace period. At least `1m` (twice the 30s requeue) |
+| `--orphan-sweep-interval` | `1m` | how often stale records are evaluated (a started sweep advances every 5s) |
+| `--orphan-sweep-unproven-after` | `168h` | sweep the instances of a deleted blueprint (kcp no longer serves them, so nothing proves them gone) once their record is this old, counted from its last refresh. An outage never deletes, except a record without the instance fields (written before ADR 0016), which cannot be probed: it is swept at this age if the provider workspace still answers. `0` never sweeps without proof. `0` or at least `--orphan-sweep-stale-after` |
 
 The kubeconfig is **not** a flag: the binary calls `ctrl.GetConfigOrDie()`, which
 honors `KUBECONFIG` (set by the chart to `/etc/kcp/<key>` when a kubeconfig Secret
@@ -75,6 +79,7 @@ is configured) and otherwise falls back to in-cluster/default config — which i
 | `controller.healthProbeBindAddress` | `--health-probe-bind-address` + the container/probe port |
 | `controller.metricsBindAddress` | `--metrics-bind-address` (`"0"` disables) |
 | `controller.leaderElect` | adds `--leader-elect` when true |
+| `controller.orphanSweep.enabled` / `.staleAfter` / `.interval` / `.unprovenAfter` | `--orphan-sweep-enabled` / `-stale-after` / `-interval` / `-unproven-after` (defaults `true`, `5m`, `1m`, `168h`) |
 | `controller.extraArgs` | appended verbatim (use for `--zap-log-level`, `--zap-devel`, `--leader-election-namespace`, …) |
 | `kcp.kubeconfigSecret.name` / `.key` | mounts the Secret at `/etc/kcp` and sets `KUBECONFIG=/etc/kcp/<key>`; **no mount** when name is empty |
 | `image.repository` / `.tag` / `.pullPolicy` | container image (`ghcr.io/opendefensecloud/krop-controller`; tag defaults to `appVersion`) |
@@ -115,14 +120,15 @@ leader election runs multiple active managers and is unsupported.
   `healthz.Ping` checks.
 - **Logs.** Structured zap; production JSON by default. Tune with `--zap-log-level`
   / `--zap-devel` via `controller.extraArgs`. The entrypoint logs the effective
-  `version`, bind addresses, leader-election settings, and the derived provider
-  `workspace` on startup. Levels and fields follow
+  `version`, bind addresses, leader-election settings, the orphan sweep settings
+  (`orphanSweepEnabled`, `orphanSweepStaleAfter`, `orphanSweepInterval`,
+  `orphanSweepUnprovenAfter`), and the derived provider `workspace` on startup. Levels and fields follow
   [ADR 0013](decisions/0013-leveled-structured-logging.md):
 
   | `--zap-log-level` | Shows | Typical lines |
   | --- | --- | --- |
-  | `info` (default) | errors, rare lifecycle, deletions krop decides on | reconcile errors; `published APIExport`, `deleted APIExport` (or `deleted APIResourceSchemas` when the export was already gone); `starting` / `stopping instance manager`; `pruned children`, `deleted children`, `swept orphaned children` (one line per instance pass and target) |
-  | `debug` (= V(1)) | why each instance pass ended | `pass ended` with `outcome` (`Complete`, `NotReady`, `Pending`, `ExternalNotFound`, `Failed`), `node`, `reason`; `APIExport unchanged` |
+  | `info` (default) | errors, rare lifecycle, deletions krop decides on | reconcile errors; `published APIExport`, `deleted APIExport` (or `deleted APIResourceSchemas` when the export was already gone); `starting` / `stopping instance manager`; `pruned children`, `deleted children` (one line per instance pass and target, also for the orphan sweep); `sweeping orphaned instance` (with `basis` and `reason`), `orphan sweep finished`, `dropping superseded liveness record`, `kept stale liveness records` (with `count`, once per sweep pass) |
+  | `debug` (= V(1)) | why each instance pass ended | `pass ended` with `outcome` (`Complete`, `NotReady`, `Pending`, `ExternalNotFound`, `Failed`), `node`, `reason`; `APIExport unchanged`; `keeping stale liveness record` with `verdict`, `reason` and `age`; `orphan sweep wave` |
   | `2` (= V(2)) | what each pass did | `node applied` / `node read` / `node skipped` per node; `liveness record fresh` |
 
   Fields are the same in every component:
@@ -236,34 +242,58 @@ garbage collector delete all consumer children at once, regardless of krop's
 finalizer; provider and host children still go in waves. Use the default
 (background) propagation to keep the order.
 
-### 2. The orphan sweep (mid-life unbind)
+### 2. The orphan sweep
 
-The finalizer only fires while the instance is still **observable**. If a consumer
-**unbinds** the APIExport mid-life, the virtual workspace disengages that logical
-cluster: the instance reconciler stops running for it, the finalizer never fires,
-and its provider-target children would orphan forever. The `Sweeper`
-(`internal/controller/sweeper.go`, run on the provider manager) recovers them:
+kcp waits for the finalizer when an instance is deleted, also when the consumer
+deletes its APIBinding or its workspace. An instance's children orphan only when
+someone removes its finalizer by hand while krop is not running. The `Sweeper`
+(`internal/controller/sweeper.go`, run on the provider manager) reclaims those,
+and only those
+([ADR 0016](decisions/0016-proof-based-orphan-sweep.md); the sequence diagrams are
+in [architecture.md](architecture.md#43-garbage-collection)):
 
-- On **every complete reconcile pass**, the reconciler upserts a per-instance
-  **liveness record** — a `ConfigMap` in the record namespace (`default`), labeled
-  `krop.opendefense.cloud/liveness=true`, carrying the instance-UID label, a
-  `lastReconciled` RFC3339 timestamp, and the provider-child GVKs to delete. A
-  live instance keeps its record fresh (the reconciler requeues ~every 30s).
-- The Sweeper ticks every `SweepInterval` (1m). For any record whose
-  `lastReconciled` is older than `StaleAfter` (5m), it deletes that instance's
-  recorded provider children (by instance-UID label, per GVK) and then the record.
-- A **startup grace period** of `StaleAfter` defers the first sweep: after any
-  restart/redeploy/crashloop, every record is already stale while the controller
-  re-discovers endpoint slices and re-reconciles the fleet to refresh records.
-  Without the grace, the first tick would wrongly sweep still-live instances.
+- On every pass of an existing instance (also a pending or failed one), the
+  reconciler rewrites the instance's **liveness record**: a `ConfigMap`
+  `krop-live-<hash>` in the record namespace (`default`) of the provider workspace,
+  labeled `krop.opendefense.cloud/liveness=true`. It carries `lastReconciled`, the
+  instance's API version, name and namespace, and the provider and host child kinds.
+- Every `--orphan-sweep-interval` the Sweeper asks kcp about each instance whose
+  record is older than `--orphan-sweep-stale-after`. It reads the instance through
+  every endpoint of the export's `APIExportEndpointSlice`, uncached. It sweeps only
+  when every endpoint answers `404 NotFound` for that instance while a well-formed
+  list of its resource has neither the instance nor its name, and this holds on
+  two passes in a row. A `403` from any endpoint, a `5xx`, a timeout, a connection
+  error or a missing endpoint slice is never proof. A probe ends after a minute.
+- A sweep deletes the provider and host children in reverse delete waves, like the
+  finalizer, then the record. Once its first wave is deleted, the record carries
+  `sweepStartedAt` and `sweepBasis` (`proof` or `unproven`), and the sweep finishes
+  even across restarts. If the reconciler writes the record meanwhile, the sweep
+  stops.
+- Without proof, only the instances of a **deleted blueprint** are swept (the
+  provider workspace answers, but neither the APIExport nor an endpoint slice
+  exists; the log reason is `the APIExport … and its endpoint slice are gone`),
+  once their record is older than `--orphan-sweep-unproven-after` (`168h`). kcp no
+  longer serves them, so nothing can be proven. The time counts from the record's
+  last refresh, so the provider has at most a week to restore the blueprint, less
+  if the instance had already been failing; raise the value or set `0` to keep
+  them until an operator decides. An APIExport without an endpoint slice is never
+  swept.
+- The Sweeper acts on nothing during `--orphan-sweep-stale-after` after it starts
+  and after a failed record List, so every live instance can rewrite its record
+  first.
 
-**Tuning invariant.** `StaleAfter` must comfortably exceed the **worst-case
-fleet catch-up after a restart** (endpoint-slice rediscovery ≈30s each +
-re-reconcile of every instance), not merely the ~30s heartbeat. The shipped 5m is
-~10x the heartbeat and is intentionally conservative — the cost is a bounded delay
-before an orphan is reclaimed; the benefit is never sweeping a live instance.
-These values live as `orphanStaleAfter` / `orphanSweepInterval` in
-`cmd/controller/main.go` and are not currently chart-exposed.
+**What an outage does.** While kcp or the virtual workspace is unreachable, the
+Sweeper keeps every record and logs `kept stale liveness records` once per pass;
+`--zap-log-level=debug` shows the verdict and reason per record. Nothing is swept,
+however long the outage lasts; a full kcp outage does not even evaluate the records,
+because they cannot be listed.
+
+**After upgrading** from a version without ADR 0016, records lack the instance
+fields until each live instance's next pass (within about 30s). A record that is
+never rewritten cannot be probed and is swept by the 168h fallback, even while
+the virtual workspace is down, as long as the provider workspace answers (a full
+kcp outage stops the record List, so nothing is evaluated). This is the one case
+an outage does not protect; `--orphan-sweep-unproven-after=0` disables it.
 
 ---
 
@@ -285,7 +315,10 @@ These values live as `orphanStaleAfter` / `orphanSweepInterval` in
 - **Blueprint deletion.** The blueprint's finalizer cascade-unpublishes the API:
   it deletes the `APIExport` + `APIResourceSchema` and stops the instance manager.
   **Bound consumers lose the type** — treat blueprint deletion as an API
-  withdrawal and coordinate with consumers first.
+  withdrawal and coordinate with consumers first. The instances' provider and host
+  children stay until their liveness record is `--orphan-sweep-unproven-after`
+  (168h) old, counted from its last refresh, and are then swept; re-applying the
+  blueprint within that time keeps them and resumes serving.
 
 ---
 
@@ -303,7 +336,7 @@ These values live as `orphanStaleAfter` / `orphanSweepInterval` in
 | Blueprint stuck `Ready=False` `ClaimIdentityUnresolved` | foreign export not bound | Bind the foreign consumer-target type's export in the provider workspace; the resync republishes. |
 | Blueprint stuck `Ready=False` `PublishFailed` | provider-workspace RBAC / apis.kcp.io access | Confirm `provider-rbac.yaml` is applied in the provider workspace and `${SA_IDENTITY}` matches. |
 | Instance created but **nothing** happens | provider can't serve through the vw | The `apiexports/content` grant in `provider-rbac.yaml` is missing/mis-scoped → the endpoint watcher fails discovery with `access denied` (invisible to admin-context testing). See [permissions.md](permissions.md). |
-| Provider child orphaned after a consumer unbind | sweeper/liveness | Check the liveness record ConfigMaps (`-l krop.opendefense.cloud/liveness=true` in the record namespace) and their `lastReconciled`; the Sweeper reclaims after `StaleAfter`. Verify the controller isn't crashlooping (which resets the startup grace). |
+| Provider or host children left after an instance is gone | sweeper/liveness | Check the liveness record ConfigMaps (`-l krop.opendefense.cloud/liveness=true` in the record namespace) and their `lastReconciled`; at `--zap-log-level=debug`, `keeping stale liveness record` names the verdict and reason. The Sweeper reclaims on proof, or after `--orphan-sweep-unproven-after` (168h) without. Verify the controller isn't crashlooping (which resets the startup grace). |
 | Pod won't start: "kubeconfig must be workspace-scoped" | kubeconfig not pinned to a workspace | The mounted kubeconfig's server URL must contain `/clusters/<provider-path>`. Re-mint via the `Kubeconfig` CR and re-pin. |
 | `replicaCount>1` but duplicate work / churn | leader election off | Set `controller.leaderElect=true`. |
 

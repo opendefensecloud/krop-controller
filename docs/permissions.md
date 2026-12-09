@@ -100,17 +100,18 @@ Everything the controller does in the provider workspace it does as
   **must** replace/extend it with the exact provider-target GVKs their own
   blueprints emit. **Do not** use a `*`/`*` wildcard — that re-creates the broad
   grant this model exists to remove.
-- **Liveness records + orphan sweep (design §11)** — provider-target children
-  orphan if a consumer unbinds the APIExport mid-life: the instance reconciler
-  stops running for that logical cluster, so its finalizer never fires. To recover,
-  the reconciler upserts a per-instance **liveness record** (a `ConfigMap` in the
-  `default` namespace, labeled `krop.opendefense.cloud/liveness=true`) on every
-  complete pass, and the `Sweeper` (`internal/controller/sweeper.go`, run on the
-  provider manager) deletes the recorded provider children + the record once the
-  record goes stale. Both run with the controller's own provider-workspace
-  identity, so **no extra RBAC** is required beyond the `configmaps`
-  create/get/list/watch/update/patch/delete grant `provider-rbac.yaml` already
-  ships (the same rule used for provider-target ConfigMaps).
+- **Liveness records + orphan sweep ([ADR 0016](decisions/0016-proof-based-orphan-sweep.md))**
+  — provider and host children orphan if an instance's finalizer is removed by
+  hand while krop is down. To recover, the reconciler upserts a per-instance
+  **liveness record** (a `ConfigMap` in the `default` namespace, labeled
+  `krop.opendefense.cloud/liveness=true`) on every pass, and the `Sweeper`
+  (`internal/controller/sweeper.go`, run on the provider manager) deletes the
+  recorded children + the record once kcp proves the instance gone. The proof reads
+  the export's `apiexportendpointslices` and gets/lists the instance kind through
+  the virtual workspace (`apiexports/content`). All of it runs with the
+  controller's own provider-workspace identity, so **no extra RBAC** is required
+  beyond the `configmaps`, `apiexportendpointslices` and `apiexports/content`
+  grants `provider-rbac.yaml` already ships.
 
 Apply `config/kcp/rbac/provider-rbac.yaml`.
 

@@ -67,17 +67,6 @@ import (
 // relying on the (deprecated) rate-limited Requeue flag.
 const requeueInterval = 30 * time.Second
 
-// Orphan-sweep tuning (idea.md §11). A live instance refreshes its provider-side
-// liveness record on every complete pass, which the reconciler requeues every
-// requeueInterval (~30s). The sweeper deems a record's instance orphaned once its
-// lastReconciled is older than orphanStaleAfter and reclaims its provider
-// children. orphanStaleAfter MUST comfortably exceed requeueInterval so a live
-// instance whose refresh merely lagged is never swept — 5min gives ~10x margin.
-const (
-	orphanStaleAfter    = 5 * time.Minute
-	orphanSweepInterval = 1 * time.Minute
-)
-
 // endpointSlicePollInterval / endpointSliceTimeout bound the wait for the
 // APIExportEndpointSlice, which kcp auto-creates shortly after the Registrar
 // publishes the APIExport. The slice does not exist at the instant OnPublished
@@ -178,6 +167,9 @@ func run() error {
 			"Path to a kubeconfig for the host cluster to provision host-target children into. Defaults to in-cluster config; empty + no in-cluster config disables the host target.")
 	)
 
+	// Orphan sweeper flags (--orphan-sweep-*), see sweep_config.go.
+	sweepCfg := registerSweepFlags(flag.CommandLine)
+
 	// zap logging flags (--zap-log-level, --zap-devel, --zap-encoder, ...).
 	zapOpts := newZapOptions()
 	zapOpts.BindFlags(flag.CommandLine)
@@ -187,13 +179,16 @@ func run() error {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 	rootCtx := signals.SetupSignalHandler()
 	entryLog := log.Log.WithName("entrypoint")
-	entryLog.Info("starting krop-controller",
+	entryLog.Info("starting krop-controller", append([]any{
 		"version", version,
 		"healthProbeBindAddress", *healthProbeAddr,
 		"metricsBindAddress", *metricsAddr,
 		"leaderElect", *leaderElect,
 		"leaderElectionNamespace", *leaderElectNamespace,
-	)
+	}, sweepCfg.logFields()...)...)
+	if err := sweepCfg.validate(requeueInterval); err != nil {
+		return fmt.Errorf("invalid orphan sweep flags: %w", err)
+	}
 
 	cfg := ctrl.GetConfigOrDie()
 	if err := kropkcp.ValidateKubeconfig(cfg.Host); err != nil {
@@ -493,17 +488,21 @@ func run() error {
 		return fmt.Errorf("building registrar controller: %w", err)
 	}
 
-	// Orphan sweeper: reclaims provider-target children whose consumer instance
-	// unbound the APIExport mid-life (so its finalizer never fired). It runs on
-	// the provider-workspace manager since it needs provider-workspace access,
-	// reconciling against the liveness records the instance reconciler refreshes.
-	if err := mgr.Add(&kropctrl.Sweeper{
-		ProviderClient: providerClient,
-		HostClient:     hostClient,
-		StaleAfter:     orphanStaleAfter,
-		SweepInterval:  orphanSweepInterval,
-	}); err != nil {
-		return fmt.Errorf("adding orphan sweeper: %w", err)
+	// Orphan sweeper (ADR 0016): deletes the provider and host children of
+	// instances kcp proves gone, by their liveness records in the provider
+	// workspace. Disabled, the records are still written.
+	if sweepCfg.Enabled {
+		if err := mgr.Add(&kropctrl.Sweeper{
+			ProviderClient: providerClient,
+			HostClient:     hostClient,
+			Discovery:      childDiscovery,
+			Prober:         &kropctrl.VirtualWorkspaceProber{ProviderClient: providerClient, Config: cfg},
+			StaleAfter:     sweepCfg.StaleAfter,
+			SweepInterval:  sweepCfg.Interval,
+			UnprovenAfter:  sweepCfg.UnprovenAfter,
+		}); err != nil {
+			return fmt.Errorf("adding orphan sweeper: %w", err)
+		}
 	}
 
 	entryLog.Info("starting provider manager", "workspace", workspace)

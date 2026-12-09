@@ -62,6 +62,10 @@ func mergeClaims(inputs ...[]apisv1alpha2.PermissionClaim) []apisv1alpha2.Permis
 		return cmp.Compare(i.Resource, j.Resource)
 	})
 
+	if len(all) == 0 {
+		return nil
+	}
+
 	out := []apisv1alpha2.PermissionClaim{all[0]}
 	for _, in := range all {
 		last := out[len(out)-1]

@@ -33,6 +33,10 @@ spec:
             {{- if .Values.controller.leaderElect }}
             - --leader-elect
             {{- end }}
+            - --orphan-sweep-enabled={{ .Values.controller.orphanSweep.enabled }}
+            - --orphan-sweep-stale-after={{ .Values.controller.orphanSweep.staleAfter }}
+            - --orphan-sweep-interval={{ .Values.controller.orphanSweep.interval }}
+            - --orphan-sweep-unproven-after={{ .Values.controller.orphanSweep.unprovenAfter }}
             {{- if .Values.hostKubeconfig.kubeconfigSecret.name }}
             - --host-kubeconfig=/etc/host-kubeconfig/{{ .Values.hostKubeconfig.kubeconfigSecret.key }}
             {{- end }}
