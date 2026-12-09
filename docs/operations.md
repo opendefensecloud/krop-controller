@@ -63,7 +63,7 @@ The binary (`cmd/controller/main.go`) accepts:
 | `--orphan-sweep-enabled` | `true` | run the orphan sweeper; liveness records are written either way |
 | `--orphan-sweep-stale-after` | `5m` | how long a liveness record may go unrefreshed before the sweeper asks kcp about its instance; also the startup grace period. At least `1m` (twice the 30s requeue) |
 | `--orphan-sweep-interval` | `1m` | how often stale records are evaluated (a started sweep advances every 5s) |
-| `--orphan-sweep-unproven-after` | `168h` | sweep the instances of a deleted blueprint (kcp no longer serves them, so nothing proves them gone) once their record is this old, counted from its last refresh; an outage never deletes. `0` never sweeps without proof. `0` or at least `--orphan-sweep-stale-after` |
+| `--orphan-sweep-unproven-after` | `168h` | sweep the instances of a deleted blueprint (kcp no longer serves them, so nothing proves them gone) once their record is this old, counted from its last refresh. An outage never deletes, except a record without the instance fields (written before ADR 0016), which cannot be probed: it is swept at this age if the provider workspace still answers. `0` never sweeps without proof. `0` or at least `--orphan-sweep-stale-after` |
 
 The kubeconfig is **not** a flag: the binary calls `ctrl.GetConfigOrDie()`, which
 honors `KUBECONFIG` (set by the chart to `/etc/kcp/<key>` when a kubeconfig Secret
@@ -290,8 +290,10 @@ because they cannot be listed.
 
 **After upgrading** from a version without ADR 0016, records lack the instance
 fields until each live instance's next pass (within about 30s). A record that is
-never rewritten cannot be probed and is swept by the 168h fallback, even during
-an outage.
+never rewritten cannot be probed and is swept by the 168h fallback, even while
+the virtual workspace is down, as long as the provider workspace answers (a full
+kcp outage stops the record List, so nothing is evaluated). This is the one case
+an outage does not protect; `--orphan-sweep-unproven-after=0` disables it.
 
 ---
 

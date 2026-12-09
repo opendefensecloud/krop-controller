@@ -104,7 +104,9 @@ through its finalizer, and leaks them if the finalizer is stripped.
 - On sharded kcp, where shards that do not serve a cluster answer `403`, a stripped
   finalizer's orphans are never proven and stay until an operator deletes them.
 - A record without the instance fields, from a krop version before this decision,
-  is swept after 7 days even during an outage, because it cannot be probed.
+  is swept after 7 days because it cannot be probed, also during a virtual-workspace
+  outage as long as the provider workspace answers (a full kcp outage keeps it, since
+  the records cannot be listed). `UnprovenAfter: 0` keeps it.
 - An orphan whose virtual workspace stays broken is kept until the workspace answers
   again; an operator can delete its children by hand.
 - A stripped finalizer is still reclaimed after `StaleAfter`, now on proof and in

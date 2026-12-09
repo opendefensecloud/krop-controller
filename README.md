@@ -159,10 +159,11 @@ New to blueprints? Start with
   change and self-heals a crashed manager.
 - **Cross-workspace GC + orphan sweep.** Finalizer-driven, label-based garbage
   collection across both workspaces, plus a liveness-record orphan sweep that
-  deletes only what kcp proves orphaned, so an outage never deletes anything. The
-  one exception is a week-long fallback for instances of a deleted blueprint and
-  for records an older krop wrote without the instance's name, which cannot be
-  probed.
+  deletes only what kcp proves orphaned. Without proof, only instances of a
+  deleted blueprint are swept, after a week. An outage never deletes anything,
+  with one exception: a record an older krop wrote without the instance's name
+  cannot be probed and is swept once a week old if the provider workspace still
+  answers (`--orphan-sweep-unproven-after=0` disables both).
 - **Least-privilege by construction.** The chart renders **no** host-cluster
   ClusterRole/Role — only a ServiceAccount + Deployment. All authority lives in
   kcp RBAC + accepted claims.

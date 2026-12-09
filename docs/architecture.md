@@ -512,7 +512,7 @@ What each situation leads to (verified against kcp 0.32, 0.33 and 0.34 by
 | kcp or only the virtual workspace unreachable, broken credentials, a `403` on any endpoint, a reconcile that keeps failing | kept, however long it lasts |
 | APIExport kept, but its endpoint slice removed | kept, however long it lasts |
 | Blueprint deleted by the provider | kept until the record is 168h (`unprovenAfter`) old, counted from its last refresh, then swept; restoring the blueprint before that keeps everything |
-| Record written by a krop version before ADR 0016 (no instance fields) | rewritten on the next pass of a live instance; otherwise swept once it is 168h old, outage or not, because it cannot be probed |
+| Record written by a krop version before ADR 0016 (no instance fields) | rewritten on the next pass of a live instance; otherwise, because it cannot be probed, swept once it is 168h old while the provider workspace answers, also during a virtual-workspace outage (a full kcp outage keeps it: the records cannot be listed); `unprovenAfter: 0` keeps it |
 
 The Sweeper also waits one stale-after after it starts before it acts, so a
 restarted controller first lets every live instance rewrite its record.
