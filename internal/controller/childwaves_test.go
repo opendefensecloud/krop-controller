@@ -106,3 +106,31 @@ func TestDeleteWave_SkipsTerminatingAndReturnsFirstFailure(t *testing.T) {
 		t.Errorf("beats = %d, want one per Delete", beats)
 	}
 }
+
+// A child that changed after it was listed (relabelled for a new instance, or
+// replaced under the same name) is not deleted from the stale listing: the
+// next pass lists it again. That is no failure (final review, CodeRabbit).
+func TestDeleteWave_SkipsChildChangedSinceListed(t *testing.T) {
+	ctx := context.Background()
+	provider := fake.NewClientBuilder().WithObjects(mkChild(cmGVK, "child", "a", 1)).Build()
+	listed := &unstructured.Unstructured{}
+	listed.SetGroupVersionKind(cmGVK)
+	if err := provider.Get(ctx, client.ObjectKey{Namespace: "default", Name: "child"}, listed); err != nil {
+		t.Fatal(err)
+	}
+	current := listed.DeepCopy()
+	current.SetLabels(map[string]string{kropengine.LabelInstanceUID: "uid-new"})
+	if err := provider.Update(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+
+	failure := deleteWave(ctx, map[kropengine.Target]client.Client{kropengine.TargetProvider: provider},
+		[]ownedChild{{target: kropengine.TargetProvider, gvk: cmGVK, obj: listed, wave: 1}}, func() {})
+
+	if failure != nil {
+		t.Fatalf("failure = %v, want none for a changed child", failure.err)
+	}
+	if !exists(t, provider, cmGVK, "child") {
+		t.Fatal("deleted a child that changed after it was listed")
+	}
+}

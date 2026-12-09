@@ -212,6 +212,9 @@ type childDeleteError struct {
 }
 
 // deleteWave deletes every child of the wave that is not already terminating.
+// Each Delete requires the UID and resourceVersion the child was listed with: a
+// child that changed since (relabelled for a new instance, or replaced under the
+// same name) is left to the next pass, which lists it again; that is no failure.
 // A failing Delete does not stop its siblings; the first failure is returned.
 // beat runs after every Delete (the deletion pass keeps its liveness record
 // fresh with it). NotFound counts as deleted. Deletions krop started are
@@ -223,8 +226,11 @@ func deleteWave(ctx context.Context, clients map[kropengine.Target]client.Client
 		if c.obj.GetDeletionTimestamp() != nil {
 			continue
 		}
-		err := clients[c.target].Delete(ctx, c.obj)
+		err := clients[c.target].Delete(ctx, c.obj, listedAs(c.obj))
 		beat()
+		if apierrors.IsConflict(err) {
+			continue
+		}
 		if client.IgnoreNotFound(err) != nil {
 			if first == nil {
 				first = &childDeleteError{child: c, err: err}
@@ -244,4 +250,18 @@ func deleteWave(ctx context.Context, clients map[kropengine.Target]client.Client
 	}
 
 	return first
+}
+
+// listedAs is the Delete precondition that the object is still the one listed:
+// same UID and resourceVersion (only those that are set).
+func listedAs(obj *unstructured.Unstructured) client.Preconditions {
+	var p client.Preconditions
+	if uid := obj.GetUID(); uid != "" {
+		p.UID = &uid
+	}
+	if rv := obj.GetResourceVersion(); rv != "" {
+		p.ResourceVersion = &rv
+	}
+
+	return p
 }
