@@ -12,6 +12,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,8 @@ import (
 	"time"
 
 	apisv1alpha1 "github.com/kcp-dev/sdk/apis/apis/v1alpha1"
+	apisv1alpha2 "github.com/kcp-dev/sdk/apis/apis/v1alpha2"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
@@ -84,8 +87,16 @@ type InstanceProber interface {
 // defaultProbeTimeout bounds each request to an endpoint.
 const defaultProbeTimeout = 10 * time.Second
 
-// listPageSize is the page size of the control list.
-const listPageSize = 500
+// defaultProbeDeadline bounds a whole probe, so a stalled provider List or an
+// endpoint that never ends its list cannot hold the sweeper.
+const defaultProbeDeadline = time.Minute
+
+// maxListPages bounds the control list; reaching it is unclear.
+const maxListPages = 1000
+
+// listPageSize is the page size of the control list, small enough that a page
+// of large objects stays below maxResponseBytes.
+const listPageSize = 100
 
 // VirtualWorkspaceProber probes every endpoint of the export's
 // APIExportEndpointSlice, uncached. At each endpoint it gets the instance and,
@@ -100,6 +111,8 @@ type VirtualWorkspaceProber struct {
 	Config *rest.Config
 	// Timeout bounds each request; zero means 10s.
 	Timeout time.Duration
+	// Deadline bounds a whole probe; zero means 1m.
+	Deadline time.Duration
 
 	once    sync.Once
 	http    *http.Client
@@ -108,6 +121,12 @@ type VirtualWorkspaceProber struct {
 
 // Probe returns the combined verdict of all endpoints.
 func (p *VirtualWorkspaceProber) Probe(ctx context.Context, t ProbeTarget) ProbeResult {
+	deadline := p.Deadline
+	if deadline == 0 {
+		deadline = defaultProbeDeadline
+	}
+	ctx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
 	gv, err := schema.ParseGroupVersion(t.APIVersion)
 	if !t.identified() || err != nil {
 		return ProbeResult{VerdictUnproven, "the record does not identify the instance (written before ADR 0016?)"}
@@ -136,7 +155,7 @@ func (p *VirtualWorkspaceProber) Probe(ctx context.Context, t ProbeTarget) Probe
 		get := fetch(ctx, hc, base+"/"+t.Name)
 		var list listResult
 		if get.err == nil && get.status == http.StatusNotFound {
-			list = listAll(ctx, hc, base, t.UID)
+			list = listAll(ctx, hc, base, t)
 		}
 		v, why := classifyEndpoint(get, list, t)
 		per[i], reasons[i] = v, "endpoint "+u+": "+why
@@ -145,33 +164,48 @@ func (p *VirtualWorkspaceProber) Probe(ctx context.Context, t ProbeTarget) Probe
 	return combineVerdicts(per, reasons)
 }
 
-// endpoints returns the URLs of the export's endpoint slice, or the verdict
-// when there are none: unserved when the slice does not exist (ProviderClient
-// must be uncached, or a cold cache would look like a deleted blueprint),
-// unproven otherwise.
+// endpoints returns the URLs of every endpoint slice of the export (the
+// default slice and any partition slices), or the verdict when there are none.
+// Without a slice it asks for the APIExport itself: only a deleted export is
+// unserved (the blueprint was deleted). kcp can run an export without its
+// default slice, and its instances may exist then, so that is unproven.
+// ProviderClient must be uncached, or a cold cache would look like a deleted
+// export.
 func (p *VirtualWorkspaceProber) endpoints(ctx context.Context, export string) ([]string, *ProbeResult) {
 	var slices apisv1alpha1.APIExportEndpointSliceList
 	if err := p.ProviderClient.List(ctx, &slices); err != nil {
 		return nil, &ProbeResult{VerdictUnproven, "listing endpoint slices: " + err.Error()}
 	}
+	found := false
+	var urls []string
+	seen := map[string]bool{}
 	for i := range slices.Items {
 		if slices.Items[i].Spec.APIExport.Name != export {
 			continue
 		}
-		var urls []string
+		found = true
 		for _, e := range slices.Items[i].Status.APIExportEndpoints {
-			if e.URL != "" {
+			if e.URL != "" && !seen[e.URL] {
+				seen[e.URL] = true
 				urls = append(urls, e.URL)
 			}
 		}
-		if len(urls) == 0 {
-			return nil, &ProbeResult{VerdictUnproven, "the endpoint slice of export " + export + " has no endpoints"}
-		}
-
+	}
+	switch {
+	case len(urls) > 0:
 		return urls, nil
+	case found:
+		return nil, &ProbeResult{VerdictUnproven, "the endpoint slices of export " + export + " have no endpoints"}
+	}
+	err := p.ProviderClient.Get(ctx, client.ObjectKey{Name: export}, &apisv1alpha2.APIExport{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil, &ProbeResult{VerdictUnserved, "the APIExport " + export + " and its endpoint slice are gone (blueprint deleted?)"}
+	case err != nil:
+		return nil, &ProbeResult{VerdictUnproven, "no endpoint slice for export " + export + ", and getting the APIExport failed: " + err.Error()}
 	}
 
-	return nil, &ProbeResult{VerdictUnserved, "no endpoint slice for export " + export + " (blueprint deleted?)"}
+	return nil, &ProbeResult{VerdictUnproven, "the APIExport " + export + " exists but has no endpoint slice"}
 }
 
 func (p *VirtualWorkspaceProber) httpClient() (*http.Client, error) {
@@ -201,6 +235,8 @@ type listResult struct {
 	err    error
 	status int
 	hasUID bool
+	// replacedBy is the UID of another object with the instance's name.
+	replacedBy string
 }
 
 // maxResponseBytes bounds a response body read into memory.
@@ -217,18 +253,23 @@ func fetch(ctx context.Context, hc *http.Client, u string) httpAnswer {
 		return httpAnswer{err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return httpAnswer{err: err}
+	}
+	if len(body) > maxResponseBytes {
+		return httpAnswer{err: fmt.Errorf("response larger than %d bytes", maxResponseBytes)}
 	}
 
 	return httpAnswer{status: resp.StatusCode, body: body}
 }
 
-// listAll lists every page of base and reports whether uid is among the items.
-func listAll(ctx context.Context, hc *http.Client, base, uid string) listResult {
+// listAll lists every page of base and reports whether the instance, or another
+// object with its name, is among the items.
+func listAll(ctx context.Context, hc *http.Client, base string, t ProbeTarget) listResult {
 	cont := ""
-	for {
+	seen := map[string]bool{}
+	for range maxListPages {
 		q := url.Values{"limit": {fmt.Sprint(listPageSize)}}
 		if cont != "" {
 			q.Set("continue", cont)
@@ -241,24 +282,38 @@ func listAll(ctx context.Context, hc *http.Client, base, uid string) listResult 
 			return listResult{status: a.status}
 		}
 		var page struct {
+			Kind     string          `json:"kind"`
 			Metadata metav1.ListMeta `json:"metadata"`
-			Items    []struct {
+			Items    *[]struct {
 				Metadata metav1.ObjectMeta `json:"metadata"`
 			} `json:"items"`
 		}
 		if err := json.Unmarshal(a.body, &page); err != nil {
 			return listResult{err: fmt.Errorf("decoding list: %w", err)}
 		}
-		for _, item := range page.Items {
-			if string(item.Metadata.UID) == uid {
+		// Only a well-formed list says anything about absence.
+		if !strings.HasSuffix(page.Kind, "List") || page.Items == nil {
+			return listResult{err: fmt.Errorf("the 200 response is not a list (kind %q)", page.Kind)}
+		}
+		for _, item := range *page.Items {
+			switch {
+			case string(item.Metadata.UID) == t.UID:
 				return listResult{status: http.StatusOK, hasUID: true}
+			case item.Metadata.Name == t.Name:
+				return listResult{status: http.StatusOK, replacedBy: string(item.Metadata.UID)}
 			}
 		}
 		if page.Metadata.Continue == "" {
 			return listResult{status: http.StatusOK}
 		}
+		if seen[page.Metadata.Continue] {
+			return listResult{err: errors.New("the list repeats its continue token")}
+		}
+		seen[page.Metadata.Continue] = true
 		cont = page.Metadata.Continue
 	}
+
+	return listResult{err: fmt.Errorf("the list has more than %d pages", maxListPages)}
 }
 
 // endpointVerdict is what one endpoint says about the instance.
@@ -310,6 +365,8 @@ func classifyEndpoint(get httpAnswer, list listResult, t ProbeTarget) (endpointV
 		return epUnclear, fmt.Sprintf("NotFound, but the control list answered %d", list.status)
 	case list.hasUID:
 		return epUnclear, "NotFound, but the control list contains the instance"
+	case list.replacedBy != "":
+		return epSuperseded, "NotFound, but the control list has an instance of the same name with UID " + list.replacedBy
 	}
 
 	return epGone, "NotFound, and the list of its resource does not contain it"

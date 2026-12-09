@@ -12,12 +12,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	apisv1alpha1 "github.com/kcp-dev/sdk/apis/apis/v1alpha1"
+	apisv1alpha2 "github.com/kcp-dev/sdk/apis/apis/v1alpha2"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var probeTarget = ProbeTarget{
@@ -34,8 +38,8 @@ const (
 	bodyOtherUID   = `{"metadata":{"name":"demo","uid":"uid-2"}}`
 	bodyNotFound   = `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","details":{"name":"demo","group":"krop.opendefense.cloud","kind":"kubernetesclusters"},"code":404}`
 	bodyNotFoundX  = `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","details":{"name":"other"},"code":404}`
-	bodyListEmpty  = `{"metadata":{},"items":[]}`
-	bodyListHasUID = `{"metadata":{},"items":[{"metadata":{"name":"demo","uid":"uid-1"}}]}`
+	bodyListEmpty  = `{"kind":"KubernetesClusterList","apiVersion":"krop.opendefense.cloud/v1alpha1","metadata":{},"items":[]}`
+	bodyListHasUID = `{"kind":"KubernetesClusterList","apiVersion":"krop.opendefense.cloud/v1alpha1","metadata":{},"items":[{"metadata":{"name":"demo","uid":"uid-1"}}]}`
 )
 
 func TestClassifyEndpoint(t *testing.T) {
@@ -134,6 +138,9 @@ func probeScheme(t *testing.T) *runtime.Scheme {
 	if err := apisv1alpha1.AddToScheme(s); err != nil {
 		t.Fatal(err)
 	}
+	if err := apisv1alpha2.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
 
 	return s
 }
@@ -184,8 +191,13 @@ func TestVirtualWorkspaceProber(t *testing.T) {
 		{"403 only", []*fakeVW{{getStatus: 403}}, VerdictUnproven},
 		{"403 and gone", []*fakeVW{{getStatus: 403}, gone()}, VerdictGone},
 		{"deleted export: 500", []*fakeVW{{getStatus: 500}}, VerdictUnproven},
+		// Recreated between the get and the list: its children are the new
+		// instance's, so this is superseded, never gone.
+		{"replacement appears in the control list", []*fakeVW{{getStatus: 404, getBody: bodyNotFound, listPages: []string{
+			`{"kind":"KubernetesClusterList","metadata":{},"items":[{"metadata":{"name":"demo","uid":"uid-2"}}]}`,
+		}}}, VerdictSuperseded},
 		{"paginated list has the instance on page 2", []*fakeVW{{getStatus: 404, getBody: bodyNotFound, listPages: []string{
-			`{"metadata":{"continue":"p1"},"items":[]}`, bodyListHasUID,
+			`{"kind":"KubernetesClusterList","metadata":{"continue":"p1"},"items":[]}`, bodyListHasUID,
 		}}}, VerdictUnproven},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -199,6 +211,29 @@ func TestVirtualWorkspaceProber(t *testing.T) {
 			}
 		})
 	}
+
+	// Only a well-formed list proves absence: a 200 that is not a list, or
+	// whose items are missing, says nothing about the instance.
+	for name, body := range map[string]string{
+		"200 that is not a list": `{"message":"upstream unavailable"}`,
+		"list without items":     `{"kind":"KubernetesClusterList","metadata":{}}`,
+		"page over the byte cap": `{"kind":"KubernetesClusterList","metadata":{},"items":[],"pad":"` + strings.Repeat("x", maxResponseBytes) + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			vw := &fakeVW{getStatus: 404, getBody: bodyNotFound, listPages: []string{body}}
+			if got := proberFor(t, probeTarget.Export, serve(t, vw)).Probe(context.Background(), probeTarget); got.Verdict != VerdictUnproven {
+				t.Fatalf("Probe = %+v, want unproven", got)
+			}
+		})
+	}
+
+	t.Run("an oversized page is reported as such", func(t *testing.T) {
+		body := `{"kind":"KubernetesClusterList","metadata":{},"items":[],"pad":"` + strings.Repeat("x", maxResponseBytes) + `"}`
+		vw := &fakeVW{getStatus: 404, getBody: bodyNotFound, listPages: []string{body}}
+		if got := proberFor(t, probeTarget.Export, serve(t, vw)).Probe(context.Background(), probeTarget); !strings.Contains(got.Reason, "larger than") {
+			t.Fatalf("Probe = %+v, want a reason naming the size limit", got)
+		}
+	})
 
 	t.Run("gone and unreachable", func(t *testing.T) {
 		got := proberFor(t, probeTarget.Export, serve(t, gone()), closed.URL).Probe(context.Background(), probeTarget)
@@ -236,10 +271,35 @@ func TestVirtualWorkspaceProber_RequestPaths(t *testing.T) {
 // unserved, the only verdict the unproven fallback may act on. Everything else
 // here is plain unproven.
 func TestVirtualWorkspaceProber_NoProofWithoutEndpoints(t *testing.T) {
-	t.Run("no slice", func(t *testing.T) {
+	t.Run("no slice, no export", func(t *testing.T) {
 		p := &VirtualWorkspaceProber{ProviderClient: fake.NewClientBuilder().WithScheme(probeScheme(t)).Build(), Config: &rest.Config{}}
-		if got := p.Probe(context.Background(), probeTarget); got.Verdict != VerdictUnserved || !strings.Contains(got.Reason, "endpoint slice") {
-			t.Fatalf("Probe = %+v, want unserved for a missing slice", got)
+		if got := p.Probe(context.Background(), probeTarget); got.Verdict != VerdictUnserved || !strings.Contains(got.Reason, "APIExport") {
+			t.Fatalf("Probe = %+v, want unserved for a deleted export", got)
+		}
+	})
+	// kcp can run an export without its default slice; krop cannot serve it
+	// then, so its records go stale, but the instances may well exist.
+	t.Run("no slice, export exists", func(t *testing.T) {
+		export := &apisv1alpha2.APIExport{Name: probeTarget.Export}
+		p := &VirtualWorkspaceProber{ProviderClient: fake.NewClientBuilder().WithScheme(probeScheme(t)).WithObjects(export).Build(), Config: &rest.Config{}}
+		if got := p.Probe(context.Background(), probeTarget); got.Verdict != VerdictUnproven {
+			t.Fatalf("Probe = %+v, want unproven while the export exists", got)
+		}
+	})
+	// A partition slice of the same export must not hide the default slice's
+	// endpoints: every slice of the export is probed.
+	t.Run("an empty partition slice and the default slice", func(t *testing.T) {
+		alive := &fakeVW{getStatus: 200, getBody: bodyAlive}
+		p := proberFor(t, probeTarget.Export, serve(t, alive))
+		empty := &apisv1alpha1.APIExportEndpointSlice{
+			Name: "aaa-partition",
+			Spec: apisv1alpha1.APIExportEndpointSliceSpec{APIExport: apisv1alpha1.ExportBindingReference{Name: probeTarget.Export}},
+		}
+		if err := p.ProviderClient.Create(context.Background(), empty); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Probe(context.Background(), probeTarget); got.Verdict != VerdictAlive {
+			t.Fatalf("Probe = %+v, want alive from the default slice", got)
 		}
 	})
 	t.Run("slice without endpoints", func(t *testing.T) {
@@ -262,6 +322,48 @@ func TestVirtualWorkspaceProber_NoProofWithoutEndpoints(t *testing.T) {
 		}
 		p := &VirtualWorkspaceProber{ProviderClient: fake.NewClientBuilder().WithScheme(noKCP).Build(), Config: &rest.Config{}}
 		if got := p.Probe(context.Background(), probeTarget); got.Verdict != VerdictUnproven {
+			t.Fatalf("Probe = %+v, want unproven", got)
+		}
+	})
+}
+
+// probeWithin runs p.Probe and fails the test if it does not return in time.
+func probeWithin(t *testing.T, p *VirtualWorkspaceProber, d time.Duration) ProbeResult {
+	t.Helper()
+	done := make(chan ProbeResult, 1)
+	go func() { done <- p.Probe(context.Background(), probeTarget) }()
+	select {
+	case got := <-done:
+		return got
+	case <-time.After(d):
+		t.Fatalf("Probe did not return within %s", d)
+
+		return ProbeResult{}
+	}
+}
+
+// A probe never holds the sweeper: an endpoint that repeats its continue token
+// and a provider List that never answers both end as unproven.
+func TestVirtualWorkspaceProber_Bounded(t *testing.T) {
+	t.Run("repeated continue token", func(t *testing.T) {
+		vw := &fakeVW{getStatus: 404, getBody: bodyNotFound, listPages: []string{
+			`{"kind":"KubernetesClusterList","metadata":{"continue":"p0"},"items":[]}`,
+		}}
+		p := proberFor(t, probeTarget.Export, serve(t, vw))
+		if got := probeWithin(t, p, 5*time.Second); got.Verdict != VerdictUnproven {
+			t.Fatalf("Probe = %+v, want unproven", got)
+		}
+	})
+	t.Run("stalled provider List", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(probeScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+				<-ctx.Done()
+
+				return ctx.Err()
+			},
+		}).Build()
+		p := &VirtualWorkspaceProber{ProviderClient: cl, Config: &rest.Config{}, Deadline: 200 * time.Millisecond}
+		if got := probeWithin(t, p, 5*time.Second); got.Verdict != VerdictUnproven {
 			t.Fatalf("Probe = %+v, want unproven", got)
 		}
 	})
