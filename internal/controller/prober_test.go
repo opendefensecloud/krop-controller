@@ -80,7 +80,8 @@ func TestCombineVerdicts(t *testing.T) {
 		{"no endpoints", nil, VerdictUnproven},
 		{"alive wins", []endpointVerdict{epGone, epAlive, epUnclear}, VerdictAlive},
 		{"superseded", []endpointVerdict{epSuperseded, epNotHere}, VerdictSuperseded},
-		{"gone and not here", []endpointVerdict{epNotHere, epGone}, VerdictGone},
+		// A 403 can also be the serving shard with broken authz: it vetoes.
+		{"gone and 403", []endpointVerdict{epNotHere, epGone}, VerdictUnproven},
 		{"gone and unclear", []endpointVerdict{epGone, epUnclear}, VerdictUnproven},
 		{"only not here", []endpointVerdict{epNotHere, epNotHere}, VerdictUnproven},
 	} {
@@ -189,7 +190,7 @@ func TestVirtualWorkspaceProber(t *testing.T) {
 		{"plain 404", []*fakeVW{{getStatus: 404, getBody: "404 page not found", listPages: []string{bodyListEmpty}}}, VerdictUnproven},
 		{"404 for another name", []*fakeVW{{getStatus: 404, getBody: bodyNotFoundX, listPages: []string{bodyListEmpty}}}, VerdictUnproven},
 		{"403 only", []*fakeVW{{getStatus: 403}}, VerdictUnproven},
-		{"403 and gone", []*fakeVW{{getStatus: 403}, gone()}, VerdictGone},
+		{"403 and gone", []*fakeVW{{getStatus: 403}, gone()}, VerdictUnproven},
 		{"deleted export: 500", []*fakeVW{{getStatus: 500}}, VerdictUnproven},
 		// Recreated between the get and the list: its children are the new
 		// instance's, so this is superseded, never gone.

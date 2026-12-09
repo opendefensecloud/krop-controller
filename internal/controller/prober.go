@@ -324,8 +324,9 @@ const (
 	epAlive
 	epSuperseded
 	epGone
-	// epNotHere: the endpoint does not serve the consumer's cluster (403). It
-	// is also what broken credentials look like, so it never proves anything.
+	// epNotHere: a 403. A shard that does not serve the consumer's cluster
+	// answers it, but so does the serving shard with broken authz, so it vetoes
+	// proof like an unclear answer.
 	epNotHere
 )
 
@@ -336,7 +337,7 @@ func classifyEndpoint(get httpAnswer, list listResult, t ProbeTarget) (endpointV
 	case get.err != nil:
 		return epUnclear, "get: " + get.err.Error()
 	case get.status == http.StatusForbidden:
-		return epNotHere, "403, the endpoint does not serve the cluster"
+		return epNotHere, "403 (the endpoint does not serve the cluster, or krop is not allowed to read it)"
 	case get.status == http.StatusOK:
 		var obj struct {
 			Metadata metav1.ObjectMeta `json:"metadata"`
@@ -373,9 +374,9 @@ func classifyEndpoint(get httpAnswer, list listResult, t ProbeTarget) (endpointV
 }
 
 // combineVerdicts combines the endpoints' verdicts: alive if any endpoint has
-// the instance, superseded if any has another of its name, gone only if at
-// least one endpoint proves it gone and every other one does not serve the
-// cluster, unproven otherwise.
+// the instance, superseded if any has another of its name, gone only if every
+// endpoint proves it gone, unproven otherwise. A 403 vetoes proof: it may hide
+// the instance on the serving shard.
 func combineVerdicts(per []endpointVerdict, reasons []string) ProbeResult {
 	pick := func(v endpointVerdict) (string, bool) {
 		for i, x := range per {
@@ -395,12 +396,12 @@ func combineVerdicts(per []endpointVerdict, reasons []string) ProbeResult {
 	if why, ok := pick(epUnclear); ok {
 		return ProbeResult{VerdictUnproven, why}
 	}
+	if why, ok := pick(epNotHere); ok {
+		return ProbeResult{VerdictUnproven, why}
+	}
 	if why, ok := pick(epGone); ok {
 		return ProbeResult{VerdictGone, why}
 	}
-	if len(per) == 0 {
-		return ProbeResult{VerdictUnproven, "no endpoints"}
-	}
 
-	return ProbeResult{VerdictUnproven, "no endpoint serves the cluster (403)"}
+	return ProbeResult{VerdictUnproven, "no endpoints"}
 }
