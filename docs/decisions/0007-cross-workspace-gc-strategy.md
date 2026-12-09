@@ -6,6 +6,9 @@ Accepted. The finalizer path (2.) is refined by
 [ADR 0015](0015-ordered-instance-deletion.md): children are deleted in reverse
 waves, the finalizer stays until none is left, and deletion passes refresh the
 liveness record so the Sweeper does not take over a deletion in progress.
+Point 4 (the time-based sweep) and the unbind premise in the context are
+superseded by [ADR 0016](0016-proof-based-orphan-sweep.md): kcp waits for the
+finalizer on unbind, and the Sweeper now deletes only with proof.
 
 ## Context
 
