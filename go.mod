@@ -10,7 +10,7 @@ require (
 	github.com/kcp-dev/sdk v0.33.7
 	github.com/kubernetes-sigs/kro v0.9.4
 	github.com/onsi/ginkgo/v2 v2.35.0
-	github.com/onsi/gomega v1.44.0
+	github.com/onsi/gomega v1.45.0
 	go.uber.org/zap v1.28.0
 	k8s.io/apiextensions-apiserver v0.36.7
 	k8s.io/apimachinery v0.36.7
@@ -81,7 +81,7 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/exp v0.0.0-20260824195058-e88cd73687aa // indirect
 	golang.org/x/mod v0.43.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
