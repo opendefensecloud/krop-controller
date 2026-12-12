@@ -1,7 +1,7 @@
 # Build the krop-controller binary (the single kcp controller at ./cmd/controller).
 # Multi-arch: the builder runs on $BUILDPLATFORM and cross-compiles Go to $TARGETARCH;
 # the distroless runtime stage has no RUN, so amd64+arm64 needs no QEMU.
-FROM --platform=$BUILDPLATFORM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
