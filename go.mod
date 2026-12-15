@@ -10,7 +10,7 @@ require (
 	github.com/kcp-dev/sdk v0.33.8
 	github.com/kubernetes-sigs/kro v0.9.4
 	github.com/onsi/ginkgo/v2 v2.37.0
-	github.com/onsi/gomega v1.44.0
+	github.com/onsi/gomega v1.45.0
 	go.uber.org/zap v1.28.0
 	k8s.io/apiextensions-apiserver v0.36.8
 	k8s.io/apimachinery v0.36.8
