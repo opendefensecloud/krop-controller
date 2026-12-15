@@ -6,7 +6,7 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     go-overlay = {
-      url = "github:purpleclay/go-overlay";
+      url = "github:purpleclay/go-overlay/f288addfbf8c2974ebe7149ac3fdd7a56b428efd";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flake-utils.follows = "flake-utils";
     };

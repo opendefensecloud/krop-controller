@@ -23,6 +23,13 @@
       "groupSlug": "go-version"
     },
     {
+      "description": "The dev shell takes Go from go-overlay, so goVersion in flake.nix only resolves once go-overlay is relocked to a revision that ships that version. Renovate only updates flake inputs pinned to a rev, hence the rev pin in flake.nix.",
+      "matchManagers": ["nix"],
+      "matchDepNames": ["go-overlay"],
+      "groupName": "golang version sync",
+      "groupSlug": "go-version"
+    },
+    {
       "description": "Stay on kcp 0.33 and Kubernetes 1.36 until both move together. kcp sdk 0.34 and multicluster-provider 0.10 require Kubernetes 0.37, and so do controller-runtime and multicluster-runtime 0.25 and controller-tools 0.24. Lift all five rules together.",
       "matchPackageNames": ["/^k8s\\.io/(api|apimachinery|apiextensions-apiserver|apiserver|client-go|component-base)$/"],
       "allowedVersions": "<0.37.0"
