@@ -144,6 +144,7 @@
       "original": {
         "owner": "purpleclay",
         "repo": "go-overlay",
+        "rev": "f288addfbf8c2974ebe7149ac3fdd7a56b428efd",
         "type": "github"
       }
     },
