@@ -1,5 +1,5 @@
 {
-  description = "dependency-controller - development environment";
+  description = "krop-controller - development environment";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
